@@ -5,7 +5,7 @@
 use crate::fur_root::{collect_surface, eval_scalar, eval_vec3, h01, sample_rooted, sample_static, unit_v3, Follicle, MAX_STRANDS};
 use crate::group::Solid;
 use em_base::hash::combine;
-use em_base::{v3, V3};
+use em_base::{par, v3, V3};
 use em_field::Program;
 use em_geo::{StrandMeta, Strands};
 use std::f32::consts::TAU;
@@ -18,6 +18,12 @@ pub(crate) const F_THICK: usize = 3;
 pub(crate) const F_LIFT: usize = 4;
 pub(crate) const F_CURL: usize = 5;
 pub(crate) const F_CLUMP: usize = 6;
+
+/// Hairs thinner than two thirds of a pixel are drawn as fewer and wider ones, up to
+/// so many times as wide: nobody sees the difference, and an animal far off is light.
+const COARSEST: f32 = 16.0;
+/// A coat cut down to `MAX_STRANDS` has hairs at most so much wider (one over this).
+const THINNED: f32 = 1.0 / 3.0;
 
 /// Vortex centre influencing hair flow around a crown, cheek, or cowlick.
 #[derive(Copy, Clone)]
@@ -130,7 +136,7 @@ fn select_follicles(base: &Solid, spec: &Spec) -> (Vec<Follicle>, f32) {
     };
     let mean_keep = mean_keep.max(0.05);
 
-    let lod_scale = if spec.leeway > 0.0 { ((spec.leeway * 0.65) / mean_thick).clamp(1.0, 4.0) } else { 1.0 };
+    let lod_scale = if spec.leeway > 0.0 { ((spec.leeway * 0.65) / mean_thick).clamp(1.0, COARSEST) } else { 1.0 };
     let desired_density = match spec.count {
         Some(n) => (n as f32 / (total_area * mean_keep)).max(0.1),
         None => max_dens / lod_scale,
@@ -138,7 +144,8 @@ fn select_follicles(base: &Solid, spec: &Spec) -> (Vec<Follicle>, f32) {
     let expected_kept = desired_density * total_area * mean_keep;
     let cap_scale = if expected_kept > MAX_STRANDS as f32 { (MAX_STRANDS as f32 * 0.92) / expected_kept } else { 1.0 };
     let sample_density = desired_density * cap_scale;
-    let mut radius_lod = lod_scale / cap_scale.sqrt().max(0.25);
+    // Half as many hairs hide the skin as well if they are twice as wide.
+    let mut radius_lod = lod_scale / cap_scale.max(THINNED);
 
     let candidates = if spec.rooted {
         let (fols, extra) = sample_rooted(base, sample_density, spec.seed);
@@ -189,16 +196,29 @@ pub(crate) fn grow_coat(base: &Solid, spec: &Spec) -> Strands {
     let clump_cell = if spec.rooted { (raw_cell * 20.0).round().max(2.0) * 0.05 } else { raw_cell };
     let (guides, grid) = build_guides(&fols, &flows, &attrs[0], spec.seed, clump_cell);
 
-    let mut p = Vec::with_capacity(fols.len() * 4);
+    // Each hair by itself, so many at once: a coat may have millions.
+    const BATCH: usize = 4096;
+    let parts = par::map(fols.len().div_ceil(BATCH), |b| {
+        let some = b * BATCH..((b + 1) * BATCH).min(fols.len());
+        let (mut p, mut ends, mut meta) = (Vec::with_capacity(some.len() * 4), Vec::with_capacity(some.len()), Vec::with_capacity(some.len()));
+        for i in some {
+            let f = fols[i];
+            let a = [attrs[0][i], attrs[1][i], attrs[2][i], attrs[3][i], attrs[4][i]];
+            let is_guard = grow_strand(f, flows[i], a, spec, radius_lod, clump_cell, &guides, &grid, &mut p);
+            ends.push(p.len() as u32);
+            meta.push(StrandMeta { root: f.root, seed: f.seed, guard: if is_guard { 1.0 } else { 0.0 }, id: f.id });
+        }
+        (p, ends, meta)
+    });
+    let mut p = Vec::with_capacity(parts.iter().map(|x| x.0.len()).sum());
     let mut starts = Vec::with_capacity(fols.len() + 1);
     let mut meta = Vec::with_capacity(fols.len());
     starts.push(0);
-
-    for (i, &f) in fols.iter().enumerate() {
-        let a = [attrs[0][i], attrs[1][i], attrs[2][i], attrs[3][i], attrs[4][i]];
-        let is_guard = grow_strand(f, flows[i], a, spec, radius_lod, clump_cell, &guides, &grid, &mut p);
-        starts.push(p.len() as u32);
-        meta.push(StrandMeta { root: f.root, seed: f.seed, guard: if is_guard { 1.0 } else { 0.0 }, id: f.id });
+    for (points, ends, metas) in parts {
+        let before = p.len() as u32;
+        p.extend(points);
+        starts.extend(ends.into_iter().map(|e| before + e));
+        meta.extend(metas);
     }
     Strands { p, motion: vec![], starts, meta }
 }
@@ -253,7 +273,7 @@ fn grow_strand(
     let root_r = 0.5 * base_thick * radius_lod * if is_guard { 0.86 + 0.28 * r_rad } else { 0.52 + 0.18 * r_rad };
     let n_segs: usize = if len < 0.55 { 2 } else if len > 6.0 { 8 } else if len > 3.2 { 6 } else if is_guard && len > 1.4 { 5 } else if is_guard && len > 0.9 { 4 } else { 3 };
 
-    let best_g = if clump_amt > 0.01 && !flyaway { nearest_guide(guides, grid, cell_of(f.root, clump_cell), f) } else { None };
+    let best_g = if clump_amt > 0.01 && !flyaway { nearest_guide(guides, grid, clump_cell, f) } else { None };
     let side = f.normal.cross(flow);
     let eff_lift = lift * if is_guard { 0.88 + 0.30 * r_jit } else { 1.08 + 0.25 * r_jit } * if flyaway { 1.45 } else { 1.0 };
     let eff_curl = curl * if is_guard { 0.55 } else { 1.65 };
@@ -375,9 +395,12 @@ fn cell_slice(grid: &[(u32, u32)], key: u32) -> &[(u32, u32)] {
 }
 
 /// Nearest compatible clump guide within the 3x3x3 spatial-cell neighbourhood.
-fn nearest_guide<'a>(guides: &'a [Guide], grid: &[(u32, u32)], c: [i32; 3], f: Follicle) -> Option<&'a Guide> {
+fn nearest_guide<'a>(guides: &'a [Guide], grid: &[(u32, u32)], cell: f32, f: Follicle) -> Option<&'a Guide> {
+    let c = cell_of(f.root, cell);
     let mut best: Option<&'a Guide> = None;
-    let mut best_d2 = f32::INFINITY;
+    // The names of cells repeat every 1024 of them, a metre or two on: a guide that far
+    // off would pull the hair across the whole animal.
+    let mut best_d2 = 12.0 * cell * cell;
     for dz in -1..=1 {
         for dy in -1..=1 {
             for dx in -1..=1 {

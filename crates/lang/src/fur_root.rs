@@ -13,11 +13,13 @@ use em_field::{Input, Program};
 use em_geo::{Mesh, Ray};
 use std::f32::consts::TAU;
 
-/// Hard upper bound on strands in one coat so accidental formulas cannot exhaust RAM.
-pub(crate) const MAX_STRANDS: usize = 260_000;
+/// Most hairs of one coat, about 900 MB of them, so that a slip in a formula cannot
+/// use up the memory. A whole zebra in full HD takes 2.8 million of each kind; with a
+/// tenth of that, and each hair wider for it, a coat looks like carpet.
+pub(crate) const MAX_STRANDS: usize = 3_000_000;
 
 /// Cap on isotropic lattice candidate lines cast for a rooted moving coat.
-const MAX_ROOTED_RAYS: usize = 4_000_000;
+const MAX_ROOTED_RAYS: usize = 32_000_000;
 
 /// Minimum `|d · n|` accepted on a rooted line; grazing lines slide along the
 /// surface when it shifts slightly. Rejecting `|d · n| < 0.5` drops one quarter

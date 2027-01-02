@@ -312,6 +312,33 @@ mod tests {
         assert!(hits > 100, "expected many ray hits on fur coat, got {hits}");
     }
 
+    fn coat(src: &str, leeway: f32) -> std::sync::Arc<em_geo::Strands> {
+        let film = Film::compile(src).expect("compile");
+        let sh = film.shapes(0, 0.5, &mut Cache::default(), |_| move |_| leeway).expect("shapes");
+        sh.scene.items.iter().find_map(|i| i.shape.strands.clone()).expect("a coat")
+    }
+
+    #[test]
+    fn hairs_of_a_long_body_stay_with_their_own_bundle() {
+        let s = coat("box 8,8,320 at 0,0,0\n  fur density 60 length .5 thick .01 clump .9\nvoid\nshot 1s\n", 1e-4);
+        let far = |i: usize| {
+            let of = &s.p[s.starts[i] as usize..s.starts[i + 1] as usize];
+            of.iter().map(|p| (em_base::v3(p[0], p[1], p[2]) - s.meta[i].root).len()).fold(0.0, f32::max)
+        };
+        let most = (0..s.meta.len()).map(far).fold(0.0, f32::max);
+        assert!(most < 1.5, "a hair half a centimetre long ends {most} cm from its root");
+    }
+
+    #[test]
+    fn a_coat_seen_from_afar_has_fewer_and_wider_hairs_that_hide_as_much() {
+        let src = "ball 10 at 0,0,0\n  fur density 900 length 1 thick .006 clump 0 guard 1\nvoid\nshot 1s\n";
+        let hides = |s: &em_geo::Strands| (0..s.meta.len()).map(|i| s.p[s.starts[i] as usize][3] as f64).sum::<f64>();
+        let (near, far) = (coat(src, 1e-4), coat(src, 0.08));
+        assert!(far.meta.len() * 5 < near.meta.len(), "{} hairs near, {} far", near.meta.len(), far.meta.len());
+        let share = hides(&far) / hides(&near);
+        assert!((0.93..1.07).contains(&share), "from afar the coat hides {share} of what it does near");
+    }
+
     #[test]
     fn fur_accepts_tints_and_refuses_bad_settings_with_hints() {
         for good in [
