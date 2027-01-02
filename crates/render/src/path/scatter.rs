@@ -4,7 +4,7 @@
 use super::cone::{Beside, Cone, SURE};
 use super::late::ALWAYS;
 use super::segment::mis;
-use super::surface::{surface, Faces, Slots};
+use super::surface::{hair_bsdf, surface, Faces, Slots};
 use super::{dim, told_apart, work, Chain, Errand, Pane, Paths, Store, Tracer, LANES, WAVE_DIMS};
 use crate::bodies::Crossing;
 use crate::camera;
@@ -147,6 +147,30 @@ impl Packet<'_> {
         let u = [a, b, self.q.get2(self.base + dim::BEAM + 1).0].map(|u| u.to_array());
         move |l| u.map(|u| u[l])
     }
+    #[inline]
+    fn hair_exit_step(&self, dir: V3x8) -> V3x8 {
+        let r = self.faces.at.hair_r();
+        let eps = offsets(self.at);
+        let t = self.faces.at.t.norm();
+        let perp = dir - t * dir.dot(t);
+        let plen = perp.len();
+        let exit_n = V3x8::select(plen.gt(Fx8::splat(1e-4)), perp / plen, self.outward);
+        exit_n * (r + eps) - self.outward * r
+    }
+
+    /// Exit offset from `at` for a ray leaving in direction `dir`. Ordinary
+    /// surfaces nudge along `outward`; hair fibres step cleanly outside the
+    /// cylindrical shaft on the side `dir` leaves towards so backlit TT rays
+    /// never self-intersect the same strand.
+    #[inline(always)]
+    pub fn exit_step(&self, dir: V3x8, crossed: Mx8) -> V3x8 {
+        if self.m.hair.is_some() {
+            return self.hair_exit_step(dir);
+        }
+        let one = Fx8::one();
+        self.outward * offsets(self.at).copysign(crossed.select(-one, one))
+    }
+
     /// Sort light that lane `l` sends on, off its body and off its interface,
     /// into the parts of the picture.
     pub fn parts(&self, p: &Paths, l: usize, body: V3, gloss: V3) -> [V3; PARTS] {
@@ -192,7 +216,12 @@ impl Tracer<'_> {
             surf.pick_lobe(q.get2(base + dim::CUT).1);
         }
         surf.blur = Fx8::load_at(&p.blur, &idx);
-        let bsdf = Bsdf::new(&surf, f.n, f.at.t, -V3x8::load_at(&p.d, &idx), a.over.eta);
+        let wo = -V3x8::load_at(&p.d, &idx);
+        let bsdf = if m.hair.is_some() {
+            hair_bsdf(m, slots, g, surf.blur, f, wo, a.over.eta)
+        } else {
+            Bsdf::new(&surf, f.n, f.at.t, wo, a.over.eta)
+        };
         let mirror = active & bsdf.is_pure_mirror() & Mx8::splat(self.errand != Errand::Scout(Store::Bounced) && self.set.caustics > 0.0);
         let cone = self.cone(p, &idx, f, &a.over, &bsdf, mirror, m.thin);
         let (at, outward) = (f.at.p, f.ng);
@@ -259,7 +288,7 @@ impl Tracer<'_> {
         }
         self.settle(p, &mut k);
         let mut split = Mx8::splat(false);
-        if m.drives(Slot::Sss) {
+        if m.drives(Slot::Sss) && m.hair.is_none() {
             let share = slot(Slot::Sss).saturate();
             if !(lampless || scout) {
                 self.glow(p, &k, &surf, share);
@@ -458,7 +487,7 @@ impl Tracer<'_> {
             return;
         }
         let known = if self.set.exact { 0.0 } else { KNOWN };
-        let e = k.bsdf.softened(Fx8::splat(known)).eval(V3x8::from_lanes(|l| found[l].map_or(V3::Y, |f| -f.d)));
+        let e = k.bsdf.eval_softened(Fx8::splat(known), V3x8::from_lanes(|l| found[l].map_or(V3::Y, |f| -f.d)));
         let flux = V3x8::from_lanes(|l| found[l].map_or(V3::ZERO, |f| f.flux));
         let (fd, fg) = ((k.beta * e.diffuse * flux).to_lanes(), (k.beta * e.glossy * flux).to_lanes());
         for l in (0..LANES).filter(|&l| found[l].is_some()) {
@@ -545,7 +574,7 @@ impl Tracer<'_> {
             k.over.store(&mut p.inside, idx, on & crossed & !s.diffuse);
         }
 
-        p.turn8(idx, on, k.at + k.outward * offsets(k.at).copysign(crossed.select(-one, one)), s.wi);
+        p.turn8(idx, on, k.at + k.exit_step(s.wi, crossed), s.wi);
         let alone = k.cone.as_ref().map_or(Fx8::splat(SURE), |c| c.going(crossed));
         s.mirror.select(-alone, s.pdf * k.pdf_scale).store_at(&mut p.pdf, idx, on);
         p.face(idx, on, &k.facing);

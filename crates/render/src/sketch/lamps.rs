@@ -16,7 +16,6 @@ use crate::prepare::Prepared;
 use em_base::{Fx8, Mx8, V3x8, LANES, V3};
 use em_field::Machine;
 use em_scene::LightShape;
-use em_shade::Bsdf;
 use std::f32::consts::FRAC_1_PI;
 
 /// If there are more lamps than this, each place asks one of them.
@@ -198,9 +197,14 @@ impl Lamps {
         let dull = m.lanes & o.width.ge(Fx8::splat(ROUGH)) & albedo.gloss.max_comp().gt(Fx8::splat(0.004));
         let gloss = albedo.gloss.max(V3x8::gray(Fx8::splat(1e-3)));
         // Its lobes, what each counts, and the solid angle that it about fills.
-        let lobe = |of: &Bsdf| gloss.luma() / of.eval(o.mirrors).glossy.luma().max(Fx8::splat(1e-6));
-        let main = if dull.any() { lobe(&m.bsdf) } else { zero };
-        let skirt = m.skirt.as_ref().filter(|_| dull.any()).map(|(of, share)| (of, *share, lobe(of)));
+        let main = if dull.any() {
+            gloss.luma() / m.bsdf.eval(o.mirrors).glossy.luma().max(Fx8::splat(1e-6))
+        } else {
+            zero
+        };
+        let skirt = m.skirt.as_ref().filter(|_| dull.any()).map(|(of, share)| {
+            (of, *share, gloss.luma() / of.eval(o.mirrors).glossy.luma().max(Fx8::splat(1e-6)))
+        });
         let (mut all, mut sum) = (Pair { body: V3x8::zero(), gloss: V3x8::zero() }, zero);
         let mut mine = vec![(V3x8::zero(), zero); each.len()];
         for (l, mine) in each.iter().zip(&mut mine) {
@@ -222,10 +226,10 @@ impl Lamps {
                 let some = dull & a.pdf.gt(zero);
                 if some.any() {
                     let fills = some.select(a.pdf.recip(), zero);
-                    let by = |of: &Bsdf, lobe: Fx8| (of.eval(a.d).glossy / gloss * fills.min(lobe)).min(V3x8::one());
-                    let mut sees = by(&m.bsdf, main);
+                    let mut sees = (m.bsdf.eval(a.d).glossy / gloss * fills.min(main)).min(V3x8::one());
                     if let Some((of, share, lobe)) = skirt {
-                        sees = V3x8::mix(sees, by(of, lobe), share);
+                        let sk = (of.eval(a.d).glossy / gloss * fills.min(lobe)).min(V3x8::one());
+                        sees = V3x8::mix(sees, sk, share);
                     }
                     let light = a.radiance * sees;
                     all.gloss += light;
@@ -314,8 +318,8 @@ pub fn shone(m: &Meeting, found: &Looks, albedo: &Pair) -> Pair {
 pub fn sunlit(r: &Prepared, m: &Meeting, at: (Fx8, Fx8), albedo: &Pair, pixels: f32) -> (Looks, Pair) {
     let look = at_sun(r, m, at);
     let mut sent = shone(m, &look, albedo);
-    if let (true, Some((dir, size))) = (m.m.ripples.is_some(), r.lights.sun_disc()) {
-        let image = m.bsdf.glint_water(V3x8::splat(dir), size, m.area(pixels).map(|side| m.faces.turning(side)));
+    if let (true, Some((dir, size)), Some(surf)) = (m.m.ripples.is_some(), r.lights.sun_disc(), m.bsdf.as_surface()) {
+        let image = surf.glint_water(V3x8::splat(dir), size, m.area(pixels).map(|side| m.faces.turning(side)));
         let light = look.radiance * look.pdf.gt(Fx8::zero()).select(look.pdf.recip(), Fx8::zero());
         sent.gloss = image * light / albedo.gloss.max(V3x8::gray(Fx8::splat(1e-3)));
     }

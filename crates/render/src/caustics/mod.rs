@@ -29,7 +29,7 @@ use em_base::{hash, v3, Aabb, Fx8, V3x8, LANES, V3};
 use em_field::Machine;
 use em_geo::Hit;
 use em_scene::{LightShape, Slot};
-use em_shade::Bsdf;
+use em_shade::bsdf::Bsdf;
 use splat::{Splat, Splats};
 use std::array::from_fn;
 use std::sync::OnceLock;

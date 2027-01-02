@@ -21,7 +21,7 @@ pub use cloud::{Density, Volume};
 pub use flight::Flight;
 pub use light::{Backdrop, Env, Haze, Light, LightShape, Sky};
 pub use make::{Iris, Make};
-pub use material::{Material, Medium, Slot, SLOTS};
+pub use material::{Hair, Material, Medium, Slot, SLOTS};
 pub use sound::Cue;
 pub use thing::Thing;
 pub use title::{Free, Title};

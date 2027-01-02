@@ -45,8 +45,10 @@ pub enum Slot {
     ReliefX,
     ReliefY,
     ReliefZ,
+    /// Animal hair medulla radius ratio, 0 for human hair to ~0.75 for fur.
+    Medulla,
 }
-pub const SLOTS: usize = 22;
+pub const SLOTS: usize = 23;
 
 impl Slot {
     /// Value used when a material does not set the slot.
@@ -58,6 +60,7 @@ impl Slot {
         1.0, 0.0, // opacity, film
         0.0, 0.0, 0.0, // emission
         0.0, 0.0, 0.0, // relief
+        0.0, // medulla
     ];
 
     /// What a surface can physically be; a pattern may overshoot.
@@ -81,6 +84,23 @@ pub struct Medium {
 
 impl Medium {
     pub const VACUUM: Medium = Medium { absorb: V3::ZERO, scatter: V3::ZERO, g: 0.0 };
+}
+
+/// Whole-coat hair scattering parameters attached to a fur or hair material.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Hair {
+    /// Cuticle scale tilt in radians (about 3 deg = 0.052 rad).
+    pub shift: f32,
+    /// Azimuthal roughness across the fibre cross-section.
+    pub azimuth: f32,
+    /// Default medulla-to-fibre radius ratio when `Slot::Medulla` is not driven.
+    pub medulla: f32,
+}
+
+impl Default for Hair {
+    fn default() -> Hair {
+        Hair { shift: 0.052, azimuth: 0.32, medulla: 0.55 }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +128,8 @@ pub struct Material {
     /// Gravity-capillary water ripples paired with a `sea` mesh, evaluated
     /// directly from exact local triangle spacing and directional pixel footprint.
     pub ripples: Option<Arc<Ripples>>,
+    /// Cylindrical hair and animal-fur scattering model, when set.
+    pub hair: Option<Hair>,
 }
 
 impl Default for Material {
@@ -124,6 +146,7 @@ impl Default for Material {
             sss_radius: V3::splat(0.1),
             rank: 0,
             ripples: None,
+            hair: None,
         }
     }
 }
@@ -155,7 +178,7 @@ impl Material {
     }
     /// Does light that falls on one side show on the other?
     pub fn lets_light_through(&self) -> bool {
-        self.thin || self.drives(Slot::Clear) || self.drives(Slot::Through)
+        self.thin || self.drives(Slot::Clear) || self.drives(Slot::Through) || self.hair.is_some()
     }
     pub fn emits(&self) -> bool {
         self.drives(Slot::EmitR) || self.drives(Slot::EmitG) || self.drives(Slot::EmitB)

@@ -8,7 +8,7 @@ use em_base::{Fx8, V3x8, LANES, V3};
 use em_field::Machine;
 use em_geo::{Hit, Lines, Placed, Ray, World};
 use em_scene::{Material, Slot};
-use em_shade::Bsdf;
+use em_shade::bsdf::Bsdf;
 use std::array::from_fn;
 
 /// Layers that light may cross; hardly any is left after more.

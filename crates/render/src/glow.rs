@@ -85,7 +85,11 @@ struct Patch8 {
 
 impl Glow {
     pub fn new(r: &Prepared, set: &Settings) -> Glow {
-        let soaks = |i: &em_scene::Item| i.light.is_none() && i.materials.iter().any(|m| m.drives(Slot::Sss));
+        let soaks = |i: &em_scene::Item| {
+            i.light.is_none()
+                && i.shape.strands.is_none()
+                && i.materials.iter().any(|m| m.drives(Slot::Sss) && m.hair.is_none())
+        };
         if set.exact || r.lights.list().is_empty() || !r.scene.items.iter().any(soaks) {
             return Glow::default();
         }

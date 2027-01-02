@@ -2,14 +2,14 @@
 
 use super::MIDDLE;
 use crate::bodies::{Crossing, Inside};
-use crate::path::surface::{look_up, surface, Faces, Slots};
+use crate::path::surface::{hair_bsdf, look_up, surface, Faces, Slots};
 use crate::path::GROUP;
 use crate::prepare::Prepared;
 use em_base::{Fx8, Mx8, V3x8, LANES, V3};
 use em_field::Machine;
 use em_geo::Hit;
 use em_scene::{Material, Slot};
-use em_shade::Bsdf;
+use em_shade::{bsdf, Bsdf};
 use std::array::from_fn;
 
 /// Of gloss that sends on more than this hardly anything else is seen.
@@ -37,7 +37,7 @@ pub struct Meeting<'m> {
     pub over: Crossing,
     pub bsdf: Bsdf,
     /// The wide skirt around highlights of metal, and its share of them.
-    pub skirt: Option<(Bsdf, Fx8)>,
+    pub skirt: Option<(bsdf::Bsdf, Fx8)>,
     slots: &'m Slots,
     group: usize,
     /// The ways of all rays.
@@ -74,11 +74,15 @@ impl Bunch {
                     let over = Crossing::new(matter, m, f.item, f.outside, idx.map(|i| self.inside[i as usize]));
                     let d = V3x8::load_at(&self.d, &idx);
                     let mut of = surface(m, &slots, k);
-                    let bsdf = Bsdf::new(&of, f.n, f.at.t, -d, over.eta);
+                    let bsdf = if m.hair.is_some() {
+                        hair_bsdf(m, &slots, k, Fx8::zero(), f, -d, over.eta)
+                    } else {
+                        Bsdf::new(&of, f.n, f.at.t, -d, over.eta)
+                    };
                     let lanes = Mx8::first(group.len() - k * LANES);
                     let skirt = (m.drives(Slot::Haze) && (lanes & bsdf.albedo().1.max_comp().gt(Fx8::splat(METAL))).any()).then(|| {
                         of.pick_lobe(Fx8::zero());
-                        (Bsdf::new(&of, f.n, f.at.t, -d, over.eta), of.haze)
+                        (bsdf::Bsdf::new(&of, f.n, f.at.t, -d, over.eta), of.haze)
                     });
                     each(&Meeting { idx, lanes, m, faces: f, over, bsdf, skirt, slots: &slots, group: k, d: &self.d });
                 }

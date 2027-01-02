@@ -18,7 +18,7 @@ use em_base::{Fx8, Mx8, V3x8, LANES, V3};
 use em_field::Machine;
 use em_geo::{Hit, Ray};
 use em_scene::{Material, Slot};
-use em_shade::Bsdf;
+use em_shade::bsdf::Bsdf;
 use std::array::from_fn;
 
 /// Interfaces a beam may cross before it is given up.
@@ -247,6 +247,9 @@ fn beside(matter: &Matter, hits: [&Hit; LANES], beams: &[(Beam, f32); LANES], f:
         let size = b.near.dp.iter().map(|v| v.len2()).fold(0.0, f32::max).sqrt();
         let step = size.clamp(1e-3, 0.05);
         let it = &matter.world.items[h.item as usize];
+        if it.shape.strands.is_some() {
+            return [*h, *h];
+        }
         let inv = it.inv_at(b.s);
         let [pa, pb, pc] = it.shape.mesh.corners(h.tri as usize, b.s);
         let (e1, e2) = (pb - pa, pc - pa);

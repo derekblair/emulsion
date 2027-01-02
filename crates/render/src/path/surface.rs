@@ -10,7 +10,7 @@ use em_field::{Input, Machine, CHUNK};
 use em_geo::ripples::RippleAt;
 use em_geo::{Contact, Hit};
 use em_scene::{Material, Slot, SLOTS};
-use em_shade::{Bsdf, Surface};
+use em_shade::{Bsdf, HairSurface, Surface};
 use std::array::from_fn;
 use std::cell::OnceCell;
 
@@ -54,6 +54,8 @@ impl Faces {
         let at = matter.world.contact(hits, s);
         let outside = at.ng.dot(d).lt(Fx8::zero());
         let item = hits.map(|h| h.item);
+        let item_id = Fx8::from_array(item.map(|i| matter.ids[i as usize]));
+        let id = if at.strand_bits != 0 { at.is_strand().select(at.strand_id(), item_id) } else { item_id };
         Faces {
             item,
             tri: hits.map(|h| h.tri),
@@ -64,7 +66,7 @@ impl Faces {
             curv: [Fx8::zero(); 3],
             foot,
             foot_o: foot / at.scale,
-            id: Fx8::from_array(item.map(|i| matter.ids[i as usize])),
+            id,
             facing: at.n.dot(d).abs(),
             s,
             d,
@@ -257,7 +259,7 @@ pub(crate) const SMOOTH: f32 = 0.3;
 /// water, whose thin crests scatter backlit sunlight while keeping sharp
 /// front-surface sun glints).
 pub(crate) fn is_opaque(m: &Material) -> bool {
-    !m.thin && !m.drives(Slot::Clear) && (!m.drives(Slot::Through) || m.ripples.is_some())
+    !m.thin && !m.drives(Slot::Clear) && m.hair.is_none() && (!m.drives(Slot::Through) || m.ripples.is_some())
 }
 
 /// Where the image of the sun is light of its own, `Part::Shine`, and no gloss.
@@ -286,4 +288,22 @@ pub(crate) fn surface(m: &Material, slots: &Slots, g: usize) -> Surface {
         film: slot(Slot::Film),
         thin: Mx8::splat(m.thin),
     }
+}
+
+/// Build a cylindrical hair/fur BSDF for group `g`.
+#[inline]
+pub(crate) fn hair_bsdf(m: &Material, slots: &Slots, g: usize, blur: Fx8, f: &Faces, wo: V3x8, eta: Fx8) -> Bsdf {
+    let slot = |s: Slot| slots[s as usize][g];
+    let h = m.hair.unwrap_or_default();
+    let medulla = if m.drives(Slot::Medulla) { slot(Slot::Medulla) } else { Fx8::splat(h.medulla) };
+    let rough = if m.drives(Slot::Rough) { slot(Slot::Rough) } else { Fx8::splat(0.28) };
+    let hs = HairSurface {
+        color: V3x8::new(slot(Slot::ColorR), slot(Slot::ColorG), slot(Slot::ColorB)),
+        rough,
+        azimuth: Fx8::splat(h.azimuth),
+        shift: Fx8::splat(h.shift),
+        medulla,
+        blur,
+    };
+    Bsdf::hair(&hs, f.n, f.at.t, wo, eta)
 }

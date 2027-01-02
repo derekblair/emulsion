@@ -86,6 +86,9 @@ impl Body {
 /// `drawn` is the share of steps drawn back. Also tells the number of steps.
 #[allow(clippy::too_many_arguments)]
 pub fn walk(world: &World, item: u32, s: f32, (p, n): (V3, V3), body: &Body, carried: V3, drawn: f32, rng: &mut Rng) -> (Option<Exit>, u32) {
+    if world.items[item as usize].shape.strands.is_some() {
+        return (None, 0);
+    }
     let carried = carried.max(V3::splat(carried.max_comp() * 1e-3));
     let mut beta = V3::ONE;
     let mut o = p - n * offset(p);

@@ -30,7 +30,8 @@ use em_base::{par, Fx8, Ix8, Mx8, V3x8, LANES, V3};
 use em_field::Machine;
 use em_geo::{Hit, Ray};
 use em_scene::Slot;
-use em_shade::{Bsdf, Surface};
+use em_shade::bsdf::Bsdf;
+use em_shade::Surface;
 use std::array::from_fn;
 use std::f32::consts::{FRAC_1_PI, PI};
 
@@ -409,7 +410,7 @@ impl Sender<'_> {
             let bare = Surface { color: V3x8::zero(), ..surf };
             let solid = slots[Slot::Opacity as usize][g];
             let sss = slots[Slot::Sss as usize][g].to_array();
-            let inside: [bool; LANES] = from_fn(|l| u(l, 5) < sss[l]);
+            let inside: [bool; LANES] = if m.hair.is_some() { [false; LANES] } else { from_fn(|l| u(l, 5) < sss[l]) };
             let (p, up) = (f.at.p, f.ng);
             let o = p + up * offsets(p);
             // Paths ask for the lamp from the same side.

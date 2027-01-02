@@ -311,7 +311,7 @@ impl Tracer<'_> {
         let back = is(&|l| p.inside[idx[l] as usize] == Inside::AIR);
         let ahead = is(&|l| over.far[l] == Inside::AIR) & deep.gt(zero) & Mx8::splat(!thin);
         let d = V3x8::select(back, bends[0].apply(d_in, n), bends[1].apply(d_in, n));
-        let (sent, across_share) = bsdf.mirror_shares();
+        let (sent, across_share) = bsdf.as_surface().map_or((V3x8::zero(), V3x8::zero()), |b| b.mirror_shares());
         let transmits = across_share.max_comp().gt(zero).any() || !back.all() || !over.eta.eq(one).all();
         let r_after = near.turn(d_in, &c, &bends[0]);
         let r_hues = hues.part(d_in, &c, &bends[0], over.parts);

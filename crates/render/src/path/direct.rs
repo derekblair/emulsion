@@ -8,7 +8,6 @@ use super::{dim, Chain, Errand, Paths, Tracer, LANES, WORTH};
 use crate::frame::Part;
 use crate::lights::{Lit, Looks};
 use crate::matter::Sight;
-use crate::media::offsets;
 use em_base::hash::{combine, unit};
 use em_base::{Fx8, Ix8, Mx8, V3x8};
 use em_shade::Eval;
@@ -341,7 +340,7 @@ impl Tracer<'_> {
         let (body_v, gloss_v) = ((kept.body * light).max(-most).min(most), kept.gloss * light);
         let cand = (body_v.abs() + gloss_v).luma().to_array();
         let (mut body, mut gloss) = (body_v.to_lanes(), gloss_v.to_lanes());
-        let step = k.outward * offsets(k.at).copysign(looks.d.dot(k.outward));
+        let step = k.exit_step(looks.d, looks.d.dot(k.outward).lt(Fx8::zero()));
         let o = k.at + step;
         let (o, step, d, dist, likely) = (o.to_lanes(), step.to_lanes(), looks.d.to_lanes(), looks.dist.to_array(), looks.likely.to_array());
         // What is asked for in a mirror may be a spark in it.

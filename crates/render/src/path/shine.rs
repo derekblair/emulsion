@@ -107,10 +107,11 @@ impl Tracer<'_> {
         }
         // A shadow ray goes to some point of the disc, all of which shines.
         let looks = self.r.lights.at(k.at, &k.facing).at_sun(k.q.get2(k.base + dim::SPOT));
+        let Some(surf) = k.bsdf.as_surface() else { return };
         let image = if k.has_ripples() {
-            k.bsdf.glint_water(V3x8::splat(dir), size, k.tilt())
+            surf.glint_water(V3x8::splat(dir), size, k.tilt())
         } else {
-            k.bsdf.glint(V3x8::splat(dir), size, k.tilt())
+            surf.glint(V3x8::splat(dir), size, k.tilt())
         };
         let sure = (image.luma() * (PI / FAINT)).min(Fx8::one());
         let asks = may & looks.pdf.gt(Fx8::zero()) & k.q.get1(k.base + dim::LOOK).lt(sure);
