@@ -1,17 +1,11 @@
 //! From ray hits to the geometry that shading needs, eight at a time.
 
-use crate::mesh::Mesh;
 use crate::world::{splat_xf, Hit, Motion, Placed, World};
 use em_base::simd::{columns8, Normals8, LANES};
 use em_base::{Fx8, Mx8, V3x8, Xf8, V3};
 
 /// Position, u, normal and v of a vertex: one row that loads in one go.
 pub(crate) type Vertex = [f32; 8];
-
-pub(crate) fn vertices(m: &Mesh) -> Vec<Vertex> {
-    let row = |((p, n), uv): ((&V3, &V3), &[f32; 2])| [p.x, p.y, p.z, uv[0], n.x, n.y, n.z, uv[1]];
-    m.p.iter().zip(&m.n).zip(&m.uv).map(row).collect()
-}
 
 /// Where eight rays met surfaces.
 #[derive(Clone)]

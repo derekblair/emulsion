@@ -5,6 +5,7 @@
 //! go. Waves too short for the net are left to the material. Where the land
 //! comes up, waves break and leave a belt of foam.
 
+use super::horizon::Horizon;
 use super::{Conditions, Soil, Viewpoint, Vista, REACH};
 use crate::args::Want;
 use crate::ast::{Arg, Span};
@@ -21,6 +22,7 @@ use em_geo::terrain::{flat_terrain, Edge};
 use em_geo::waves::{Waves, Weather};
 use em_geo::{Mesh, Shape};
 use em_scene::Water;
+use std::cell::{Cell, RefCell};
 use std::f32::consts::TAU;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -62,20 +64,24 @@ impl Sea {
 pub struct Swell {
     waves: Waves,
     mat: Mat,
-    /// Particles at rest and the triangles between them.
-    net: Arc<Shape>,
+    /// Rest `(x, z)` coordinates of particles (y = 0 at rest).
+    rest_xz: Vec<[f32; 2]>,
+    /// Triangles before they move into `last` on the first exposure.
+    tri: RefCell<Vec<[u32; 3]>>,
     /// Distance to the neighbours of each particle.
     spacing: Vec<f32>,
     /// Share of foam that waves leave at each particle when they break on the
     /// shore, and their height.
     surf: Vec<f32>,
     tall: f32,
-    /// How far each lies above the level of the water, towards the horizon.
-    rise: Vec<f32>,
-    /// Wet splash reach and fading damp band above still level, cm, and horizon rise params.
+    /// Wet splash reach and fading damp band above still level, cm, and horizon rise.
     reach: f32,
     damp: f32,
-    horizon: [f32; 4],
+    end: Horizon,
+    rough: bool,
+    /// Reusable animated sea shape moved in place when the previous frame is done.
+    last: RefCell<Option<Arc<Shape>>>,
+    base_cost: Cell<f32>,
 }
 
 /// Where waves `tall` cm high break: in water less deep than they are high,
@@ -260,7 +266,8 @@ impl Builder<'_> {
             let mid = e.mid + at;
             let to_eye = view.nearest(mid);
             let unseen = if view.sees(mid, e.len) { 1.0 } else { 10.0 };
-            e.len / (EDGE * view.net * to_eye.len().max(1.0) * unseen)
+            let span = (EDGE * view.net * to_eye.len().max(1.0)).max(0.75 * view.far_blur(mid));
+            e.len / (span * unseen)
         };
         let net = flat_terrain(REACH, view.share(MOST), &excess);
         let spacing = spacing(&net);
@@ -285,19 +292,19 @@ impl Builder<'_> {
         mat.mat = Arc::new(m);
         mat.key = em_base::hash::combine64(mat.key, v.id);
         let tall = 4.0 * swing;
-        let rise: Vec<f32> = net.p.iter().map(|p| soil.end.rise(*p + at)).collect();
-        let (net, spacing, rise, surf) = if soil.land.is_some() {
+        let (net, spacing, surf) = if soil.land.is_some() {
+            let rise: Vec<f32> = net.p.iter().map(|p| soil.end.rise(*p + at)).collect();
             let shifted: Vec<V3> = net.p.iter().map(|p| *p + at).collect();
             let clearance: Vec<f32> = soil.on(&shifted).into_iter().zip(&rise).map(|(g, &r)| g.y - r - at.y).collect();
             let probe = |pts: &[V3]| {
                 let world: Vec<V3> = pts.iter().map(|&p| p + at).collect();
                 soil.on(&world).into_iter().map(|g| g.y - soil.end.rise(g) - at.y).collect()
             };
-            let (net, spacing, rise, clearance) = prune_buried(net, spacing, rise, clearance, tall, probe);
+            let (net, spacing, _, clearance) = prune_buried(net, spacing, rise, clearance, tall, probe);
             let foam = surf(&net.p, &clearance, tall, soil, v.at);
-            (net, spacing, rise, foam)
+            (net, spacing, foam)
         } else {
-            (net, spacing, rise, vec![])
+            (net, spacing, vec![])
         };
         let flowing = s.skin.mods.iter().any(|(n, _)| n == "flowing");
         let churned = s.skin.mods.iter().any(|(n, _)| n == "churned");
@@ -309,8 +316,23 @@ impl Builder<'_> {
             let runup = (3.5 + 0.65 * tall).min(120.0);
             (runup, 4.5 + 0.45 * runup)
         };
-        let horizon = soil.end.params();
-        Ok(Swell { surf, tall, rise, reach, damp, horizon, waves, mat, spacing, net: Arc::new(Shape::new(net).roughly(self.cache.grain.leeway > 0.0)) })
+        let rest_xz: Vec<[f32; 2]> = net.p.iter().map(|p| [p.x, p.z]).collect();
+        let tri = net.tri;
+        Ok(Swell {
+            surf,
+            tall,
+            reach,
+            damp,
+            end: soil.end,
+            waves,
+            mat,
+            spacing,
+            rest_xz,
+            tri: RefCell::new(tri),
+            rough: self.cache.grain.leeway > 0.0,
+            last: RefCell::new(None),
+            base_cost: Cell::new(0.0),
+        })
     }
 
     /// The water while the shutter is open, and its shore-wetting record.
@@ -324,21 +346,49 @@ impl Builder<'_> {
                 k
             }
         };
-        let net = &swell.net.mesh;
-        if net.tri.is_empty() {
+        if swell.rest_xz.is_empty() {
             return Ok(None);
         }
-        let mut water = swell.waves.at(&net.p, &swell.spacing, self.env.clock.t, exposure);
-        if !swell.surf.is_empty() {
-            for (([foam, _], &surf), p) in water.skin.iter_mut().zip(&swell.surf).zip(&water.p) {
-                // More of it where a crest comes in.
-                *foam = foam.max((surf * (0.8 + p.y / swell.tall)).clamp(0.0, 1.0));
+        let t = self.env.clock.t;
+        let mut fill = |mesh: &mut Mesh| {
+            swell.waves.at_xz_into(&swell.rest_xz, &swell.spacing, t, exposure, &mut mesh.p, &mut mesh.n, &mut mesh.motion, &mut mesh.normal_motion, &mut mesh.uv);
+            if !swell.surf.is_empty() {
+                for (([foam, _], &surf), p) in mesh.uv.iter_mut().zip(&swell.surf).zip(&mesh.p) {
+                    // More of it where a crest comes in.
+                    *foam = foam.max((surf * (0.8 + p.y / swell.tall)).clamp(0.0, 1.0));
+                }
             }
-        }
-        water.p.iter_mut().zip(&swell.rise).for_each(|(p, rise)| p.y += rise);
-        let mesh = Mesh { p: water.p, n: water.n, motion: water.motion, normal_motion: water.normal_motion, uv: water.skin, tri: net.tri.clone(), ..Mesh::default() };
+            for (p, &[x, z]) in mesh.p.iter_mut().zip(&swell.rest_xz) {
+                p.y += swell.end.rise(v3(x, 0.0, z) + v.at);
+            }
+        };
+        let prev = swell.last.borrow_mut().take();
+        let shape = match prev {
+            Some(arc) => match Arc::try_unwrap(arc) {
+                Ok(mut shape) => {
+                    let mut cost = swell.base_cost.get();
+                    shape.update_in_place(&mut cost, &mut fill);
+                    swell.base_cost.set(cost);
+                    Arc::new(shape)
+                }
+                Err(shared) => {
+                    let mut mesh = Mesh { tri: shared.mesh.tri.clone(), ..Mesh::default() };
+                    fill(&mut mesh);
+                    Arc::new(shared.moved(mesh))
+                }
+            },
+            None => {
+                let p = swell.rest_xz.iter().map(|&[x, z]| v3(x, 0.0, z)).collect();
+                let rest = Mesh { p, tri: std::mem::take(&mut *swell.tri.borrow_mut()), ..Mesh::default() };
+                let mut cost = swell.base_cost.get();
+                let shape = Shape::from_rest(rest, &mut cost, &mut fill).roughly(swell.rough);
+                swell.base_cost.set(cost);
+                Arc::new(shape)
+            }
+        };
+        *swell.last.borrow_mut() = Some(shape.clone());
         let piece = Piece {
-            shape: Arc::new(swell.net.moved(mesh)),
+            shape,
             xf: Xf::translate(v.at),
             mats: vec![swell.mat.clone()].into(),
             id: v.id,
@@ -352,7 +402,7 @@ impl Builder<'_> {
             span: None,
             reach: swell.reach,
             damp: swell.damp,
-            horizon: swell.horizon,
+            horizon: swell.end.params(),
             id: v.id,
         };
         Ok(Some((piece, shore)))
@@ -399,5 +449,46 @@ mod tests {
         assert_eq!(kept.tri.len(), 1);
         let (dropped, _, _, _) = prune_buried(coarse, vec![120.0; 3], vec![0.0; 3], vec![40.0; 3], 4.0, |pts| vec![40.0; pts.len()]);
         assert_eq!(dropped.tri.len(), 0);
+    }
+
+    #[test]
+    fn sea_reuses_shape_in_place_across_frames_and_releases() {
+        let film = crate::Film::compile("sea fetch 5 swell .3\nshot 1s 50mm f8 from 0,200,0 to 0,0,-2000 still").unwrap();
+        let mut stage = film.stage(0, crate::Cache::default()).unwrap();
+        let s0 = stage.scene(0).unwrap();
+        let sea0 = s0.items.iter().max_by_key(|i| i.shape.mesh.tri.len()).expect("sea");
+        let ptr0 = Arc::as_ptr(&sea0.shape);
+        let near = sea0
+            .shape
+            .mesh
+            .p
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (**a - v3(0.0, 0.0, -500.0)).len2().total_cmp(&(**b - v3(0.0, 0.0, -500.0)).len2()))
+            .unwrap()
+            .0;
+        let p0 = sea0.shape.mesh.p[near];
+        drop(s0);
+        let s1 = stage.scene(1).unwrap();
+        let sea1 = s1.items.iter().max_by_key(|i| i.shape.mesh.tri.len()).expect("sea");
+        assert_eq!(Arc::as_ptr(&sea1.shape), ptr0, "sea shape must be updated in place once prior frame drops");
+        assert_ne!(sea1.shape.mesh.p[near], p0, "waves must advance between frames");
+        drop(s1);
+        assert!(!stage.cache.seas.is_empty());
+        stage.release_shot(false);
+        assert!(stage.cache.seas.is_empty());
+    }
+
+    #[test]
+    fn blurred_far_sea_is_coarser_than_focused_sea() {
+        let tris = |shot: &str| {
+            let film = crate::Film::compile(&format!("sea fetch 3 swell .2\n{shot}")).unwrap();
+            let mut stage = film.stage(0, crate::Cache::default()).unwrap();
+            let scene = stage.scene(0).unwrap();
+            scene.items.iter().map(|i| i.shape.mesh.tri.len()).max().unwrap_or(0)
+        };
+        let focused = tris("shot 1s 95mm f11 from 0,260,44 to 0,0,-2000 still");
+        let blurred = tris("shot 1s 95mm f11 from 0,260,44 to 0,249,0 still");
+        assert!(blurred > 1_000 && blurred * 5 < focused, "blurred={blurred} focused={focused}");
     }
 }

@@ -74,13 +74,23 @@ impl Scene {
         self.lights.iter().cloned().chain(self.volumes.iter().filter_map(|v| v.glow(self.time))).collect()
     }
 
+    /// Whether nothing in this instant has volumes or time-varying materials.
+    pub fn is_quiet(&self) -> bool {
+        self.volumes.is_empty() && !self.items.iter().any(Item::changes)
+    }
+
+    /// Whether any single shape in the scene is large enough that holding
+    /// multiple frames at once would spend substantial memory.
+    pub fn is_heavy(&self) -> bool {
+        self.items.iter().any(|i| i.shape.mesh.tri.len() > 100_000)
+    }
+
     /// Whether a picture of the scene as it is `later` would be the same one:
     /// nothing has moved or changed, but for a camera that trembles a little.
     pub fn rests(&self, later: &Scene) -> bool {
-        let quiet = |s: &Scene| s.volumes.is_empty() && !s.items.iter().any(Item::changes);
         let alike = |(a, b): (&Item, &Item)| a.same(b);
-        quiet(self)
-            && quiet(later)
+        self.is_quiet()
+            && later.is_quiet()
             && self.items.len() == later.items.len()
             && self.items.iter().zip(&later.items).all(alike)
             && self.waters == later.waters

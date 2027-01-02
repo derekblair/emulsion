@@ -1300,4 +1300,69 @@ mod tests {
         assert!(b.is_plain_scenery_mat("oak", &none) && b.is_plain_scenery_mat("floorboards", &none));
         assert!(!b.is_plain_scenery_mat("window", &none) && !b.is_plain_scenery_mat("lampshade", &none) && !b.is_plain_scenery_mat("_leaves", &none));
     }
+
+    #[test]
+    fn wood_pores_clamp_above_one_point_six() {
+        let eval_rgb = |line: &str| {
+            let s = scene(&format!("box 20,2,20 {line}"));
+            let m = &s.items[0].materials[0];
+            let (_, out) = sampled(m, 2000, 12.0, 0.0);
+            let idx = |slot: Slot| m.slots.iter().position(|x| *x == slot).unwrap();
+            let [r, g, b] = [Slot::ColorR, Slot::ColorG, Slot::ColorB].map(idx);
+            (0..2000).map(|k| [out[r][k], out[g][k], out[b][k]]).collect::<Vec<_>>()
+        };
+        // Values above 1.6 match 1.6 identically and never push colour to zero/negative.
+        let at16 = eval_rgb("oak pore 1.6");
+        let at25 = eval_rgb("oak pore 2.5");
+        let max_diff = at16.iter().zip(&at25).flat_map(|(a, b)| (0..3).map(move |i| (a[i] - b[i]).abs())).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-6, "oak pore 2.5 differed from 1.6 by {max_diff}");
+        for wood in ["wood", "oak", "ash", "walnut", "pine", "birch", "maple", "cherry", "mahogany", "teak", "ebony", "bamboo", "painted", "planks", "driftwood", "plywood", "floorboards"] {
+            let rgb = eval_rgb(&format!("{wood} pore 2.5"));
+            let min_ch = rgb.iter().flat_map(|c| c.iter().copied()).fold(f32::INFINITY, f32::min);
+            assert!(min_ch > 1e-5, "{wood} pore 2.5 dropped to {min_ch}");
+        }
+    }
+
+    #[test]
+    fn worn_has_no_flat_craters_and_marks_edges() {
+        let eval_curve = |mat: &str, curve: f32| {
+            let s = scene(&format!("box 20,2,20 {mat}"));
+            let m = &s.items[0].materials[0];
+            let n = 4000usize;
+            let out = m.program.eval(n, |i, k| {
+                let mut r = Rng::new(k as u32 + 17);
+                let (x, z) = (r.range(-10.0, 10.0), r.range(-10.0, 10.0));
+                match i {
+                    Input::X | Input::Wx | Input::U => x,
+                    Input::Y | Input::Wy => 1.0,
+                    Input::Z | Input::Wz | Input::V => z,
+                    Input::Ny | Input::Up => 1.0,
+                    Input::Ux | Input::Vz => 1.0,
+                    Input::Foot => 0.005,
+                    Input::Id => 0.37,
+                    Input::Facing => 0.8,
+                    Input::Curve => curve,
+                    _ => 0.0,
+                }
+            });
+            let get = |slot: Slot| m.slots.iter().position(|x| *x == slot).map(|i| &out[i]);
+            let [r, g, b] = [Slot::ColorR, Slot::ColorG, Slot::ColorB].map(|s| get(s).unwrap());
+            let min_luma = (0..n).map(|k| 0.3 * r[k] + 0.6 * g[k] + 0.1 * b[k]).fold(f32::INFINITY, f32::min);
+            let [gx, gy, gz] = [Slot::ReliefX, Slot::ReliefY, Slot::ReliefZ].map(get);
+            let max_slope = match (gx, gy, gz) {
+                (Some(gx), Some(gy), Some(gz)) => (0..n).map(|k| gx[k].hypot(gz[k]).max(gy[k].abs())).fold(0.0f32, f32::max),
+                _ => 0.0,
+            };
+            (min_luma, max_slope)
+        };
+        let (base_luma, _) = eval_curve("matte", 0.0);
+        let (flat_luma, flat_slope) = eval_curve("matte worn", 0.0);
+        let (edge_luma, edge_slope) = eval_curve("matte worn", 2.5);
+        // Flat faces must not get dark circular crater pits or steep spot rims.
+        assert!(flat_luma >= base_luma * 0.99, "flat worn darkened {flat_luma} < {base_luma}");
+        assert!(flat_slope < 0.25, "flat worn had steep crater slope {flat_slope}");
+        // Outward edges take real knocks (darkening and relief above flat wear).
+        assert!(edge_luma < base_luma * 0.92, "edge worn lacked knocks: {edge_luma} vs {base_luma}");
+        assert!(edge_slope > flat_slope * 1.1, "edge slope {edge_slope} not stronger than flat {flat_slope}");
+    }
 }

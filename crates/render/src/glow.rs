@@ -56,6 +56,13 @@ pub struct Glow {
     cells: Cells<3>,
 }
 
+#[cfg(test)]
+impl Glow {
+    pub(crate) fn cells_room(&self) -> usize {
+        self.cells.room()
+    }
+}
+
 /// A body that light crosses.
 struct Lit {
     /// How far away walks must come out to be counted here, cm.
@@ -94,7 +101,9 @@ impl Glow {
             return Glow::default();
         }
         let lit = |(i, item)| if soaks(item) { Source::new(r, i as u32, set).and_then(Source::lit) } else { None };
-        Glow { bodies: r.scene.items.iter().enumerate().map(lit).collect(), cells: Cells::new(set.squares().len()) }
+        let bodies: Vec<Option<Lit>> = r.scene.items.iter().enumerate().map(lit).collect();
+        let cells = if bodies.iter().any(Option::is_some) { Cells::new(set.squares().len()) } else { Cells::default() };
+        Glow { bodies, cells }
     }
 
     /// Is the direct light counted here of walks through `item` that come out

@@ -154,8 +154,13 @@ impl Caustics {
             }
             splats
         });
-        let splats = landed.into_iter().flatten().collect();
-        Caustics { splats: Splats::new(splats), cells: Cells::new(squares.len() * 4), ages: OnceLock::new(), grain, owned, items }
+        let splats: Vec<Splat> = landed.into_iter().flatten().collect();
+        let cells = if splats.is_empty() {
+            Cells::default()
+        } else {
+            Cells::new((squares.len() * 4).min(splats.len().saturating_mul(16).max(65_536)))
+        };
+        Caustics { splats: Splats::new(splats), cells, ages: OnceLock::new(), grain, owned, items }
     }
 
     /// Light at `p`, on the surface of `item` with normal `n`, that came
@@ -311,4 +316,21 @@ fn bends_light(r: &Prepared, item: u32) -> bool {
             Bsdf::new(&surface(m, &slots, g), f.n, V3x8::zero(), f.n, Fx8::splat(m.ior)).is_pure_mirror().any()
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_caustics_keep_minimal_cells() {
+        let c = Caustics::default();
+        assert_eq!(c.cells.room(), 1);
+        let scene = em_scene::Scene::default();
+        let mut cache = crate::ShotCache::default();
+        let set = Settings { w: 64, h: 36, ..Settings::default() };
+        let r = Prepared::new(&scene, &mut cache, &set);
+        assert_eq!(r.caustics.cells.room(), 1);
+        assert_eq!(r.glow.cells_room(), 1);
+    }
 }

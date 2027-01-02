@@ -98,7 +98,7 @@ pub struct WeatherCache {
     heaps: Vec<Arc<HeapsBase>>,
     has_ice: bool,
     has_deck: bool,
-    tiles: Vec<Vec<OnceLock<TileGeo>>>,
+    tiles: [OnceLock<Vec<OnceLock<TileGeo>>>; LEVELS],
 }
 
 impl WeatherCache {
@@ -114,23 +114,21 @@ impl WeatherCache {
         if sky.broken > 0.0 {
             heaps.push(HeapsBase::new(2.3, 1.2, 0.35, sky.broken, FAR));
         }
-        let tiles = (0..LEVELS)
-            .map(|l| {
-                let across = (ROUND << l) / SIDE;
-                (0..across * across / 4).map(|_| OnceLock::new()).collect()
-            })
-            .collect();
         Arc::new(WeatherCache {
             key: Self::key(sky),
             heaps,
             has_ice: sky.cirrus > 0.0,
             has_deck: sky.overcast > 0.0,
-            tiles,
+            tiles: std::array::from_fn(|_| OnceLock::new()),
         })
     }
 
     fn tile(&self, level: usize, idx: usize) -> &TileGeo {
-        self.tiles[level][idx].get_or_init(|| TileGeo::new(self.heaps.len(), self.has_ice, self.has_deck))
+        let level_tiles = self.tiles[level].get_or_init(|| {
+            let across = (ROUND << level) / SIDE;
+            (0..across * across / 4).map(|_| OnceLock::new()).collect()
+        });
+        level_tiles[idx].get_or_init(|| TileGeo::new(self.heaps.len(), self.has_ice, self.has_deck))
     }
 }
 
@@ -145,6 +143,9 @@ pub struct Clouds {
     share: f32,
     /// Shared sun-independent cloud layout and per-tile geometry cache.
     weather: Arc<WeatherCache>,
+    /// Populate per-tile sun-independent geometry only when a moving sun is
+    /// actually reusing a prior frame's weather; static-sun shots skip it.
+    reuse: bool,
     /// Its luminance at the zenith.
     pub grey: V3,
     /// Height of the lowest of them all.
@@ -180,6 +181,7 @@ impl Clouds {
         if sky.overcast.max(sky.cumulus).max(sky.broken).max(sky.torn).max(sky.cirrus) <= 0.0 {
             return None;
         }
+        let reuse = prev.is_some_and(|p| p.weather.key == WeatherCache::key(sky));
         let weather = prev
             .filter(|p| p.weather.key == WeatherCache::key(sky))
             .map(|p| p.weather.clone())
@@ -205,7 +207,7 @@ impl Clouds {
         let grey = v3(0.97, 1.0, 1.05) * grey;
         let highest = if sky.overcast > 0.0 { deck::HIGH } else { ice::HIGH };
         let low = layers.iter().map(|(cloud, _, _)| cloud.span()[0]).fold(highest, f32::min);
-        Some(Clouds { sun: sky.sun, layers, ice, deck: Deck::new(grey), share: sky.overcast, weather, grey, low, air })
+        Some(Clouds { sun: sky.sun, layers, ice, deck: Deck::new(grey), share: sky.overcast, weather, reuse, grey, low, air })
     }
 
     /// Share of the sun or moon's light that passes all cloud layers apart
@@ -504,7 +506,7 @@ impl Paint for Clouds {
         let dirs = tile.directions();
         let mut out = vec![Layer::CLEAR; dirs.len()];
         let (first, between) = corners();
-        if let Some((level, idx)) = tile.slot() {
+        if let Some((level, idx)) = self.reuse.then(|| tile.slot()).flatten() {
             let geo = self.weather.tile(level, idx);
             self.see_cached(geo, &dirs, tile.step(), &first, &mut out);
             let rest = self.fill(&dirs, between, &mut out);
@@ -631,5 +633,14 @@ mod tests {
         assert!(lining > 3.0 * bright && lining > 2.0 * veil, "lining {lining}, veils {veil} and {bright}");
         let (inner, outer) = (of(&near, |s| s.3), of(&far, |s| s.3));
         assert!(inner > 1.3 * outer, "blue {inner} by the moon, {outer} around that");
+    }
+
+    #[test]
+    fn static_sun_dome_leaves_weather_cache_unallocated() {
+        let sky = Sky { sun: turned(25.0, 0.0), cumulus: 0.35, cirrus: 0.4, ..Sky::default() };
+        let air = Arc::new(Air::new(sky.sun, V3::ONE, sky.haze, sky.ground));
+        let clouds = Clouds::new(&sky, air).expect("clouds");
+        let _ = clouds.paint(&Tile { round: 2048, col: 64, row: 128 });
+        assert!(clouds.weather.tiles.iter().all(|l| l.get().is_none()));
     }
 }

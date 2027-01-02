@@ -237,6 +237,19 @@ impl Viewpoint {
         self.lens.iter().map(blurred).fold(0.0, f32::max).min(self.pales(size / self.pixel))
     }
 
+    /// Smallest blur disc diameter in world space at `p` behind focus across all poses, cm.
+    #[inline(always)]
+    pub fn far_blur(&self, p: V3) -> f32 {
+        if self.poses.is_empty() {
+            return 0.0;
+        }
+        self.poses
+            .iter()
+            .zip(&self.lens)
+            .map(|(q, &(pupil, focus))| pupil * ((p - q.0).len() - focus).max(0.0) / focus.max(1e-3))
+            .fold(f32::INFINITY, f32::min)
+    }
+
     /// Haze takes contrast as distance takes size: what clear air would show up
     /// to `far` is lost where both together have taken as much.
     fn pales(&self, far: f32) -> f32 {

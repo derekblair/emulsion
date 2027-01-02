@@ -5,6 +5,7 @@
 use crate::env::{dir_to_uv, uv_to_dir};
 use em_base::{par, Fx8, V3x8, V3};
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 /// Light arriving from something in the sky, and the share of the light from
@@ -75,15 +76,26 @@ pub trait Paint: Send + Sync {
     fn glance(&self, d: V3x8, width: f32) -> (V3x8, Fx8);
 }
 
+/// Levels below this are small enough to keep permanently (at most 340 tiles).
+const COARSE: usize = 4;
+/// Maximum tiles cached per dome before fine overflow queries fall back to
+/// direct evaluation, preventing refracting glass from filling RAM.
+const MAX_TILES: usize = 2048;
+
 /// The upper half of the dome; nothing is painted below the horizon.
 pub struct Canvas {
     painter: Box<dyn Paint>,
     levels: [OnceLock<Vec<OnceLock<Vec<Layer>>>>; LEVELS],
+    tiles: AtomicUsize,
 }
 
 impl Canvas {
     pub fn new(painter: impl Paint + 'static) -> Canvas {
-        Canvas { painter: Box::new(painter), levels: std::array::from_fn(|_| OnceLock::new()) }
+        Canvas {
+            painter: Box::new(painter),
+            levels: std::array::from_fn(|_| OnceLock::new()),
+            tiles: AtomicUsize::new(0),
+        }
     }
 
     fn level_tiles(&self, level: usize) -> &[OnceLock<Vec<Layer>>] {
@@ -101,7 +113,10 @@ impl Canvas {
     /// Tile `i` of a level, painted now if nobody has looked there before.
     fn tile(&self, level: usize, i: usize) -> &[Layer] {
         let (round, across) = (ROUND << level, (ROUND << level) / SIDE);
-        self.level_tiles(level)[i].get_or_init(|| self.painter.paint(&Tile { round, col: i % across * SIDE, row: i / across * SIDE }))
+        self.level_tiles(level)[i].get_or_init(|| {
+            self.tiles.fetch_add(1, Ordering::Relaxed);
+            self.painter.paint(&Tile { round, col: i % across * SIDE, row: i / across * SIDE })
+        })
     }
 
     /// Number of tiles painted so far across all levels.
@@ -131,7 +146,16 @@ impl Canvas {
         let (u, v) = dir_to_uv(d);
         let (x, y) = (u * round as f32, v * 0.5 * round as f32);
         let (cx, cy) = ((x as usize).min(round - 1), (y as usize).min(round / 4 - 1));
-        let tile = self.tile(level, cy / SIDE * (round / SIDE) + cx / SIDE);
+        let idx = cy / SIDE * (round / SIDE) + cx / SIDE;
+        let slot = &self.level_tiles(level)[idx];
+        let tile = match slot.get() {
+            Some(t) => t.as_slice(),
+            None if level >= COARSE && self.tiles.load(Ordering::Relaxed) >= MAX_TILES => {
+                let (light, pass) = self.painter.glance(V3x8::splat(d), TAU / round as f32);
+                return Layer { light: light.lane(0), pass: pass.lane(0) };
+            }
+            None => self.tile(level, idx),
+        };
         let (fx, fy) = (x - cx as f32, y - cy as f32);
         let k = (cy % SIDE) * (SIDE + 1) + cx % SIDE;
         let (a, b, c, d) = (tile[k], tile[k + 1], tile[k + SIDE + 1], tile[k + SIDE + 2]);
@@ -237,5 +261,17 @@ mod tests {
             let wide = blurred.count() as f32 * 0.05 / 2000.0;
             assert!(wide < 1.05 * width, "{wide} for {width}");
         }
+    }
+
+    #[test]
+    fn fine_overflow_respects_tile_cap_and_matches_glance() {
+        let c = Canvas::new(Compass);
+        let mut r = Rng::new(11);
+        for _ in 0..MAX_TILES + 1200 {
+            let d = em_base::v3(r.range(-1.0, 1.0), r.range(0.05, 1.0), r.range(-1.0, 1.0)).norm();
+            let got = c.at(d, 1e-4);
+            assert!((got.light - d).len() < 0.01 && got.pass == 0.5, "{d:?} {got:?}");
+        }
+        assert!(c.painted() <= MAX_TILES, "painted {} > {MAX_TILES}", c.painted());
     }
 }

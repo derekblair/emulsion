@@ -34,10 +34,10 @@ const ENOUGH: f32 = 20_000.0;
 /// moves.
 pub struct Moments {
     /// Their frames, and the scenes of some of them: always that of the middle
-    /// one. Some are heavy, so no other is made before it is needed, or kept
-    /// after that.
+    /// one.
     at: [usize; 3],
     made: [Option<Scene>; 3],
+    middle_look: Look,
     middle_cast: Option<Cast>,
     rests: bool,
 }
@@ -62,13 +62,14 @@ impl Moments {
         } else {
             (stage.scene(at[1])?, None)
         };
-        if is_told(&middle.look) {
-            return Ok(Moments { at, made: [None, Some(middle), None], middle_cast, rests: false });
+        let middle_look = middle.look.clone();
+        if is_told(&middle_look) || !middle.is_quiet() {
+            return Ok(Moments { at, made: [None, Some(middle), None], middle_look, middle_cast, rests: false });
         }
         let first = stage.scene(at[0])?;
         let last = if first.rests(&middle) { Some(stage.scene(at[2])?) } else { None };
         let rests = last.as_ref().is_some_and(|l| first.rests(l));
-        Ok(Moments { at, made: [Some(first), Some(middle), last], middle_cast, rests })
+        Ok(Moments { at, made: [Some(first), Some(middle), last], middle_look, middle_cast, rests })
     }
 
     /// Would any picture of so many `paths` in all tell the meter enough?
@@ -76,10 +77,10 @@ impl Moments {
         self.rests && paths >= ENOUGH
     }
 
-    /// The frame in the middle of the shot, its scene, and its cast if requested.
-    pub fn middle(self) -> (usize, Scene, Option<Cast>) {
+    /// The frame in the middle of the shot, its scene if kept, and its cast if requested.
+    pub fn middle(self) -> (usize, Option<Scene>, Option<Cast>) {
         let [_, middle, _] = self.made;
-        (self.at[1], middle.expect("is made before all others"), self.middle_cast)
+        (self.at[1], middle, self.middle_cast)
     }
 }
 
@@ -103,7 +104,7 @@ impl Metered {
     /// The scene of the middle one is still there afterwards.
     pub fn by(moments: &mut Moments, stage: &mut Stage, aspect: f32, free: bool, cache: &mut ShotCache, see: &See) -> Result<Result<Metered, Lack>, Vec<Error>> {
         let set = Settings { w: see.wide, h: (see.wide as f32 / aspect) as usize & !1, seed: 7, ..Settings::default() }.with_paths(PATHS);
-        let look = moments.made[1].as_ref().expect("is made before all others").look.clone();
+        let look = moments.middle_look.clone();
         let count = match is_told(&look) {
             true if !free => 0,
             _ if moments.rests => 1,
@@ -116,7 +117,9 @@ impl Metered {
                 Ok(frame) => seen.push(frame),
                 Err(lack) => return Ok(Err(lack)),
             }
-            moments.made[k] = (k == 1).then_some(scene);
+            if k == 1 {
+                moments.made[1] = Some(scene);
+            }
         }
         Ok(Ok(Metered { exposure: meter(&seen, &look), seen, shown: see.shown, look, page: OnceCell::new() }))
     }
@@ -191,6 +194,7 @@ mod tests {
             let metered = Metered::by(&mut moments, &mut stage, 16.0 / 9.0, false, &mut ShotCache::default(), &TRACED).unwrap().unwrap();
             assert_eq!(metered.seen.len(), pictures, "{look}");
             let (frame, middle, _) = moments.middle();
+            let middle = middle.expect("middle scene kept");
             let (same, other) = (stage.scene(frame).unwrap(), stage.scene(frame + 1).unwrap());
             assert!(frame == 6 && middle.rests(&same) && !middle.rests(&other), "{look}");
         }

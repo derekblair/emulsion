@@ -523,12 +523,37 @@ impl Waves {
     /// The surface at rest positions `x`, `spacing` apart, at time `t`, and
     /// what moves until `t + dt`.
     pub fn at(&self, x: &[V3], spacing: &[f32], t: f32, dt: f32) -> Surface {
+        let xz: Vec<[f32; 2]> = x.iter().map(|p| [p.x, p.z]).collect();
+        let mut all = Surface { p: vec![], n: vec![], motion: vec![], normal_motion: vec![], skin: vec![] };
+        self.at_xz_into(&xz, spacing, t, dt, &mut all.p, &mut all.n, &mut all.motion, &mut all.normal_motion, &mut all.skin);
+        all.p.iter_mut().zip(x).for_each(|(p, r)| p.y += r.y);
+        all
+    }
+
+    /// Evaluate the sea over flat `(x, z)` rest points directly into reusable mesh buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn at_xz_into(
+        &self,
+        xz: &[[f32; 2]],
+        spacing: &[f32],
+        t: f32,
+        dt: f32,
+        out_p: &mut Vec<V3>,
+        out_n: &mut Vec<V3>,
+        out_motion: &mut Vec<V3>,
+        out_nmotion: &mut Vec<V3>,
+        out_skin: &mut Vec<[f32; 2]>,
+    ) {
         const BATCH: usize = 4096;
+        let count = xz.len();
         let prep = Prepared::new(self, t, dt);
-        let blank = || vec![V3::ZERO; x.len()];
-        let mut all = Surface { p: blank(), n: blank(), motion: blank(), normal_motion: blank(), skin: vec![[0.0; 2]; x.len()] };
+        out_p.resize(count, V3::ZERO);
+        out_n.resize(count, V3::ZERO);
+        out_motion.resize(count, V3::ZERO);
+        out_nmotion.resize(count, V3::ZERO);
+        out_skin.resize(count, [0.0; 2]);
         // Everything is written where it stays.
-        let parts = all.p.chunks_mut(BATCH).zip(all.n.chunks_mut(BATCH)).zip(all.motion.chunks_mut(BATCH)).zip(all.normal_motion.chunks_mut(BATCH)).zip(all.skin.chunks_mut(BATCH));
+        let parts = out_p.chunks_mut(BATCH).zip(out_n.chunks_mut(BATCH)).zip(out_motion.chunks_mut(BATCH)).zip(out_nmotion.chunks_mut(BATCH)).zip(out_skin.chunks_mut(BATCH));
         let foam_on = prep.rare < 4.0;
         par::map_into(parts.collect(), |k, ((((p, n), motion), nmotion), skin)| {
             let first = k * BATCH;
@@ -552,8 +577,8 @@ impl Waves {
             }
             for i in (0..len).step_by(8) {
                 let idx = std::array::from_fn(|l| order[(i + l).min(len - 1)] as usize);
-                let px = Fx8::from_array(idx.map(|j| x[first + j].x));
-                let pz = Fx8::from_array(idx.map(|j| x[first + j].z));
+                let px = Fx8::from_array(idx.map(|j| xz[first + j][0]));
+                let pz = Fx8::from_array(idx.map(|j| xz[first + j][1]));
                 let g = idx.map(|j| gaps[j]);
                 let (mut min_gap, mut max_gap) = (f32::INFINITY, 0.0f32);
                 for &v in &g {
@@ -570,12 +595,12 @@ impl Waves {
                 let (foam, gust) = (foam.to_array(), gust.to_array());
                 for l in 0..(len - i).min(8) {
                     let j = order[i + l] as usize;
-                    (p[j], n[j], motion[j], nmotion[j]) = (x[first + j] + at[l], normal[l], way[l], nway[l]);
+                    let [rx, rz] = xz[first + j];
+                    (p[j], n[j], motion[j], nmotion[j]) = (V3::new(rx, 0.0, rz) + at[l], normal[l], way[l], nway[l]);
                     skin[j] = [foam[l], gust[l]];
                 }
             }
         });
-        all
     }
 
     /// Mean square slope that an octave of the waves below a metre adds, and
@@ -772,5 +797,22 @@ mod tests {
                 assert!((got.skin[i][1] - gust).abs() < 1e-4, "wind={wind} i={i} gust");
             }
         }
+    }
+
+    #[test]
+    fn at_xz_into_reuses_buffers_and_matches_at() {
+        let w = sea(9.0);
+        let x = patch(400.0, 16);
+        let xz: Vec<[f32; 2]> = x.iter().map(|p| [p.x, p.z]).collect();
+        let gaps = vec![25.0f32; x.len()];
+        let (mut p, mut n, mut motion, mut normal_motion, mut skin) = (vec![], vec![], vec![], vec![], vec![]);
+        w.at_xz_into(&xz, &gaps, 1.0, 0.02, &mut p, &mut n, &mut motion, &mut normal_motion, &mut skin);
+        let want1 = w.at(&x, &gaps, 1.0, 0.02);
+        assert_eq!((&p, &n, &motion, &normal_motion, &skin), (&want1.p, &want1.n, &want1.motion, &want1.normal_motion, &want1.skin));
+        let p_ptr = p.as_ptr();
+        w.at_xz_into(&xz, &gaps, 2.5, 0.02, &mut p, &mut n, &mut motion, &mut normal_motion, &mut skin);
+        assert_eq!(p.as_ptr(), p_ptr, "buffers must be reused in place");
+        let want2 = w.at(&x, &gaps, 2.5, 0.02);
+        assert_eq!((&p, &n, &motion, &normal_motion, &skin), (&want2.p, &want2.n, &want2.motion, &want2.normal_motion, &want2.skin));
     }
 }

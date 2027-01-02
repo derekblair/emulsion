@@ -123,6 +123,8 @@ struct Order<'a> {
     steady: bool,
     /// Describe the rendered picture in words (only for a single filmed shot).
     describe: bool,
+    /// True on the last shot of the run so static shapes can be freed before denoising.
+    last_shot: bool,
 }
 
 /// A picture, what sets it apart from photographs, and its description in words when asked.
@@ -192,7 +194,7 @@ impl Order<'_> {
         for (k, (&f, letters)) in self.frames.iter().zip(letters).enumerate() {
             let made = middle.take_if(|m| m.0 == f);
             let (mut scene, cast) = match made {
-                Some((_, s, c)) if !self.describe || c.is_some() => (s, c),
+                Some((_, Some(s), c)) if !self.describe || c.is_some() => (s, c),
                 _ if self.describe => {
                     let (s, c) = stage.scene_with_cast(f)?;
                     (s, Some(c))
@@ -202,7 +204,8 @@ impl Order<'_> {
             go_near(&mut scene.camera, self.part);
             let seed = self.exact.map_or(0, |n| hash::combine(n as u32, 0)).wrapping_add(f as u32 + 1);
             let set = Settings { w, h, seed, exact: self.exact.is_some(), ..Settings::default() }.with_paths(spp);
-            let exposed = |seen: &Frame| metered.unwrap_or_else(|| meter(std::slice::from_ref(seen), &scene.look));
+            let (camera, look) = (scene.camera.clone(), scene.look.clone());
+            let exposed = |seen: &Frame| metered.unwrap_or_else(|| meter(std::slice::from_ref(seen), &look));
             let (light, exposure, item, item_step, blur) = if way == Way::Sketch {
                 match sketch(&scene, &mut cache, &set) {
                     Ok(s) => (s.px, exposed(&s.small), if self.describe { s.item } else { vec![] }, s.item_step, if self.describe { s.blur } else { vec![] }),
@@ -218,21 +221,30 @@ impl Order<'_> {
                 };
                 (light, metered.expect("has been metered with all lamps on"), item, 1, blur)
             } else {
+                if k + 1 == self.frames.len() {
+                    stage.release_shot(!self.last_shot);
+                }
                 let mut raw = trace(&scene, &mut cache, &set);
                 let exposure = exposed(&raw);
+                drop(scene);
+                if k + 1 == self.frames.len() {
+                    cache = ShotCache::new(None, 0);
+                }
                 if self.raw || self.exact.is_some() {
                     let (item, blur) = if self.describe { (std::mem::take(&mut raw.item), std::mem::take(&mut raw.guides.blur)) } else { (vec![], vec![]) };
                     (raw.into_beauty(), exposure, item, 1, blur)
                 } else {
-                    let (item, blur) = if self.describe { (raw.item.clone(), raw.guides.blur.clone()) } else { (vec![], vec![]) };
+                    let (item, blur) = if self.describe { (std::mem::take(&mut raw.item), raw.guides.blur.clone()) } else { (vec![], vec![]) };
+                    raw.item = vec![];
+                    raw.pos = vec![];
                     (last(raw), exposure, item, 1, blur)
                 }
             };
-            let mut px = develop(light, w, h, &exposure, &scene.camera, &scene.look, f as u32);
+            let mut px = develop(light, w, h, &exposure, &camera, &look, f as u32);
             let mut rgb = to_bytes(&px, f as u32);
             let (remarks, picture) = if let Some(cast) = cast.filter(|_| self.describe) {
                 let (remarks, whole) = photo::unlike_and_whole(&rgb, w, h, way == Way::Sketch, &item, item_step);
-                let pic = Picture::of(&rgb, w, h, &scene.camera, &cast, &item, item_step, &blur, &whole);
+                let pic = Picture::of(&rgb, w, h, &camera, &cast, &item, item_step, &blur, &whole);
                 (remarks, Some(pic))
             } else {
                 (photo::unlike(&rgb, w, h, way == Way::Sketch), None)
@@ -272,7 +284,8 @@ pub fn look(args: &Args, answer: &Answer) -> Result<End, Wrong> {
     // A stage for sketches has rougher shapes and neither steam nor smoke. What has
     // to be traced after all is built anew, and shares nothing with it.
     let mut whole = Cache::default();
-    for (s, moments) in moments {
+    let shots_total = moments.len();
+    for (shot_idx, (s, moments)) in moments.into_iter().enumerate() {
         if film.proofread_first(s) {
             let faults = film.proofread_shot(s);
             if !faults.is_empty() {
@@ -313,7 +326,7 @@ pub fn look(args: &Args, answer: &Answer) -> Result<End, Wrong> {
             // Light that has come is added up, picture after picture.
             frames.sort_unstable();
         }
-        let order = Order { film, shot: s, frames, size, part: &part, raw: args.on("raw"), exact: args.num("exact"), steady, describe: count == 1 && filmed };
+        let order = Order { film, shot: s, frames, size, part: &part, raw: args.on("raw"), exact: args.num("exact"), steady, describe: count == 1 && filmed, last_shot: shot_idx + 1 == shots_total };
         let first = if quick { Way::Sketch } else { Way::Trace(args.num("spp").expect("has a default")) };
         let shown = match order.fill(&mut stage, first, answer).map_err(|e| source.report(e))? {
             Ok(shown) => {

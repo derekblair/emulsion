@@ -1,9 +1,8 @@
 //! One shot being filmed, from its statements to finished pictures.
 //!
-//! Three things happen at once: the scene of one frame is built while the
-//! frame before it is traced and the ones before that are cleaned and
-//! developed. So whatever one of them cannot spread over all threads keeps
-//! no thread waiting.
+//! For light scenes the next frame is built while the current one is traced;
+//! tracing and denoising run in turn on the same worker so their working sets
+//! never overlap.
 
 use crate::answer::{Answer, Wrong};
 use crate::clock::Clock;
@@ -16,11 +15,12 @@ use em_base::V3;
 use em_lang::{Cache, Stage};
 use em_post::denoise::REACH;
 use em_post::{denoise, develop, fade, still, titles, Exposure, Plate};
-use em_render::{render as trace, Frame, Settings, ShotCache};
-use em_scene::{Flight, Look, Title};
+use em_render::{render as trace, Settings, ShotCache};
+use em_scene::{Flight, Look, Scene, Title};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::mpsc::{sync_channel, Receiver, RecvError};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 
 pub struct Take<'a> {
@@ -87,19 +87,26 @@ impl<'a> Take<'a> {
         let soon = taken.keys().next() <= traced.first().map(|f| f + REACH).as_ref();
         taken.retain(|f, _| traced.contains(f) && (soon || w * h <= SMALL));
         traced.retain(|f| !taken.contains_key(f));
+        let last_traced = traced.last().copied();
+        let gate = (Mutex::new(false), Condvar::new());
+        let gate_ref = &gate;
         thread::scope(|s| {
-            let (build, built) = sync_channel(1);
-            let (expose, exposed) = sync_channel(0);
-            s.spawn(move || {
-                for (f, scene) in built {
-                    let raw = clock.time("trace", || trace(&scene, &mut cache, &effort::settings(f, (w, h), spp)));
-                    if expose.send((raw, scene.look)).is_err() {
-                        break;
-                    }
-                }
-            });
+            let (build, built) = sync_channel::<(usize, Scene)>(1);
             let lab = s.spawn(move || {
-                let mut lab = Lab { clock, exposure, taken, exposed, window: Window::new(all), looks: HashMap::new() };
+                let mut lab = Lab {
+                    clock,
+                    exposure,
+                    taken,
+                    built,
+                    gate: gate_ref,
+                    pending_gate: false,
+                    cache,
+                    last_traced,
+                    size: (w, h),
+                    spp,
+                    window: Window::new(all),
+                    looks: HashMap::new(),
+                };
                 for (f, slate) in frames.zip(slates) {
                     let mut px = match shown.contains(&f) {
                         true => lab.picture(f, w, h),
@@ -114,13 +121,25 @@ impl<'a> Take<'a> {
                 }
                 Ok(())
             });
-            for f in traced {
+            let total = traced.len();
+            for (idx, f) in traced.into_iter().enumerate() {
                 let scene = clock.time("scene", || stage.scene(f)).map_err(|e| source.report(e))?;
+                let wait = scene.is_heavy() && idx + 1 < total;
+                if wait {
+                    *gate.0.lock().unwrap() = true;
+                }
                 if build.send((f, scene)).is_err() {
                     break;
                 }
+                if wait {
+                    let mut busy = gate.0.lock().unwrap();
+                    while *busy {
+                        busy = gate.1.wait(busy).unwrap();
+                    }
+                }
             }
             drop(build);
+            stage.release_shot(self.shot + 1 < film.shots.len());
             lab.join().expect("pictures are finished without panicking")
         })
     }
@@ -156,26 +175,62 @@ impl<'a> Take<'a> {
     }
 }
 
-/// Where frames are cleaned and developed, in the order they come in.
+/// Where frames are traced, cleaned and developed, in the order they come in.
 struct Lab<'c> {
     clock: &'c Clock,
     /// None when nothing is to be seen.
     exposure: Option<Exposure>,
     /// Frames that were there before the film began. All others come in order.
     taken: Taken,
-    exposed: Receiver<(Frame, Look)>,
+    built: Receiver<(usize, Scene)>,
+    gate: &'c (Mutex<bool>, Condvar),
+    pending_gate: bool,
+    cache: ShotCache,
+    last_traced: Option<usize>,
+    size: (usize, usize),
+    spp: f32,
     window: Window<Plate>,
     /// Looks of the frames in the window that are still to be developed.
     looks: HashMap<usize, Look>,
 }
 
+impl Drop for Lab<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.gate.0.lock().unwrap();
+        *busy = false;
+        self.gate.1.notify_all();
+    }
+}
+
 impl Lab<'_> {
     /// What the camera saw in frame `f`, or nothing if it has stopped before.
     fn picture(&mut self, f: usize, w: usize, h: usize) -> Option<Vec<V3>> {
-        let Lab { clock, exposure, taken, exposed, window, looks } = self;
+        let Lab { clock, exposure, taken, built, gate, pending_gate, cache, last_traced, size, spp, window, looks } = self;
         let next = |f| -> Result<Plate, RecvError> {
-            let ready = |(raw, look): (Frame, Look)| (clock.time("denoise", || Plate::new(&raw)), look);
-            let (plate, look) = taken.remove(&f).map_or_else(|| exposed.recv().map(ready), Ok)?;
+            if let Some((plate, look)) = taken.remove(&f) {
+                looks.insert(f, look);
+                return Ok(plate);
+            }
+            if *pending_gate {
+                *pending_gate = false;
+                let mut busy = gate.0.lock().unwrap();
+                if *busy {
+                    *busy = false;
+                    gate.1.notify_one();
+                }
+            }
+            let (got, scene) = built.recv()?;
+            debug_assert_eq!(got, f);
+            let (raw, look) = {
+                let raw = clock.time("trace", || trace(&scene, cache, &effort::settings(got, *size, *spp)));
+                (raw, scene.look)
+            };
+            if *last_traced == Some(got) {
+                *cache = ShotCache::new(None, 0);
+            }
+            let plate = clock.time("denoise", || Plate::new(&raw));
+            drop(raw);
+            *pending_gate = true;
             looks.insert(f, look);
             Ok(plate)
         };

@@ -113,10 +113,11 @@ buffers! {
 }
 
 impl Sums {
-    /// Of `n` pixels, with what the light has met if it comes from surfaces.
-    fn new(n: usize, lit: bool) -> Sums {
-        let (v, m) = (|| vec![V3::ZERO; n], if lit { n } else { 0 });
-        Sums { light: v(), first: v(), second: v(), count: vec![0; n], weight: vec![0.0; n], squares: vec![0.0; n], met: vec![V3::ZERO; m], both: vec![0.0; m] }
+    /// Of `n` pixels, with what the light has met if it comes from surfaces,
+    /// and brightest-sample tracking for outlier filtering when `peaks` is true.
+    fn new(n: usize, lit: bool, peaks: bool) -> Sums {
+        let (v, m, p) = (|| vec![V3::ZERO; n], if lit { n } else { 0 }, if peaks { n } else { 0 });
+        Sums { light: v(), first: vec![V3::ZERO; p], second: vec![V3::ZERO; p], count: vec![0; n], weight: vec![0.0; n], squares: vec![0.0; n], met: vec![V3::ZERO; m], both: vec![0.0; m] }
     }
 
     fn told(self) -> (Light, Vec<f32>, Vec<V3>) {
@@ -148,9 +149,11 @@ impl SomeSums<'_> {
     }
 
     fn keep_brightest(&mut self, px: usize, mut c: V3) {
-        for p in [&mut self.first[px], &mut self.second[px]] {
-            if c.strength() > p.strength() {
-                std::mem::swap(&mut c, p);
+        if !self.first.is_empty() {
+            for p in [&mut self.first[px], &mut self.second[px]] {
+                if c.strength() > p.strength() {
+                    std::mem::swap(&mut c, p);
+                }
             }
         }
     }
@@ -162,7 +165,7 @@ impl SomeSums<'_> {
         for (px, w) in self.weight.iter().enumerate() {
             let (n, share) = (self.count[px] as f32, share(*w));
             self.squares[px] = spread(self.squares[px] * (n * share).powi(2), self.light[px].len2() * share.powi(2), n);
-            for v in [&mut self.light[px], &mut self.first[px], &mut self.second[px]].into_iter().chain(self.met.get_mut(px)) {
+            for v in [&mut self.light[px]].into_iter().chain(self.first.get_mut(px)).chain(self.second.get_mut(px)).chain(self.met.get_mut(px)) {
                 *v *= share;
             }
         }
@@ -275,7 +278,7 @@ impl Records {
             common: vec![Common::default(); of(extras.finds)],
         };
         let sparks = vec![vec![]; w.div_ceil(tile) * h.div_ceil(tile)];
-        Records { size: [w, h], tile, air: Sums::new(n, false), shine: Sums::new(n, false), from: from_fn(|_| Sums::new(n, true)), shown, sparks }
+        Records { size: [w, h], tile, air: Sums::new(n, false, true), shine: Sums::new(n, false, false), from: from_fn(|_| Sums::new(n, true, true)), shown, sparks }
     }
 
     /// Those of its tiles, which may be filled at the same time.
@@ -492,5 +495,19 @@ impl Record<'_> {
             s.depths[px] = spread(s.depths[px], s.depth[px] * s.depth[px], n);
         }
         [&mut self.air, &mut self.shine].into_iter().chain(&mut self.from).for_each(SomeSums::finish);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shine_omits_unused_peak_buffers() {
+        let all = Records::new([16, 16], 16, Extras::default());
+        let (frame, _) = all.finish(Squares::new(16, 16, 1));
+        assert!(frame.shine.light.peak[0].is_empty() && frame.shine.light.peak[1].is_empty());
+        assert_eq!(frame.air.light.peak[0].len(), 256);
+        assert_eq!(frame.lit[0].light.peak[0].len(), 256);
     }
 }

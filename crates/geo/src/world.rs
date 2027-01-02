@@ -3,7 +3,7 @@
 mod pairs;
 
 use crate::bvh::{Bvh8, Lines, Moving, Ray, Rays, Slabs};
-use crate::contact::{vertices, Vertex};
+use crate::contact::Vertex;
 use crate::few::Runs;
 use crate::mesh::Mesh;
 use crate::plain::Plain;
@@ -199,8 +199,20 @@ fn packet_motion(mesh: &Mesh, id: &[u32; 8]) -> [V3x8; 3] {
     [0, 1, 2].map(|k| V3x8::from_lanes(|i| q[i][k]))
 }
 
+fn leaf_boxes(mesh: &Mesh, n: usize, id: impl Fn(usize) -> [u32; 8] + Sync) -> Vec<Aabb> {
+    leaf_boxes_dyn(mesh, n, &id)
+}
+
+#[inline(never)]
+fn leaf_boxes_dyn(mesh: &Mesh, n: usize, id: &(dyn Fn(usize) -> [u32; 8] + Sync)) -> Vec<Aabb> {
+    batched(n, Aabb::EMPTY, |k| {
+        id(k).iter().filter(|&&t| t != VACANT).fold(Aabb::EMPTY, |b, &t| b.union(&around(mesh, t as usize)))
+    })
+}
+
 impl Index {
-    fn new(mesh: &Mesh) -> Index {
+    #[inline(never)]
+    fn build_topology(mesh: &Mesh) -> (Vec<[u32; 8]>, Bvh8) {
         let (boxes, inside, leaf) = pairs::sorted(mesh);
         let mut ids = Vec::with_capacity(boxes.len() * 2 / leaf + 1);
         let bvh = Bvh8::build(&boxes, leaf, |some| {
@@ -208,25 +220,97 @@ impl Index {
             ids.push(std::array::from_fn(|_| all.next().unwrap_or(VACANT)));
             ids.len() as u32 - 1
         });
+        (ids, bvh)
+    }
+
+    #[inline(never)]
+    fn new(mesh: &Mesh) -> Index {
+        let (ids, bvh) = Index::build_topology(mesh);
         Index::filled(mesh, ids, bvh)
+    }
+
+    #[inline(never)]
+    fn from_topology(ids: Vec<[u32; 8]>, mut bvh: Bvh8, mesh: &Mesh, base_cost: &mut f32) -> Index {
+        let rest_cost = bvh.cost();
+        let boxes = leaf_boxes(mesh, ids.len(), |k| ids[k]);
+        bvh.refit_in_place(|k| boxes[k as usize]);
+        drop(boxes);
+        if bvh.cost() <= rest_cost * PARTED {
+            *base_cost = rest_cost;
+            Index::filled(mesh, ids, bvh)
+        } else {
+            let idx = Index::new(mesh);
+            *base_cost = idx.bvh.cost();
+            idx
+        }
     }
 
     /// That of `mesh`, which has the triangles this one was made for, moved.
     /// None if neighbours have parted so far that it takes a new one.
     fn refit(&self, mesh: &Mesh) -> Option<Index> {
         let ids: Vec<[u32; 8]> = self.tris.iter().map(|t| t.id).collect();
-        let leaf = |k: usize| ids[k].iter().filter(|&&t| t != VACANT).fold(Aabb::EMPTY, |b, &t| b.union(&around(mesh, t as usize)));
-        let boxes = batched(ids.len(), Aabb::EMPTY, leaf);
+        let boxes = leaf_boxes(mesh, ids.len(), |k| ids[k]);
         let bvh = self.bvh.refit(|k| boxes[k as usize]);
         (bvh.cost() <= self.bvh.cost() * PARTED).then(|| Index::filled(mesh, ids, bvh))
+    }
+
+    /// Update this index in place for a mesh with the same connectivity whose
+    /// corners have moved. Returns false if neighbours parted and a rebuild is needed.
+    fn refit_in_place(&mut self, mesh: &Mesh, base_cost: f32) -> bool {
+        let boxes = leaf_boxes(mesh, self.tris.len(), |k| self.tris[k].id);
+        self.bvh.refit_in_place(|k| boxes[k as usize]);
+        drop(boxes);
+        if self.bvh.cost() > base_cost * PARTED {
+            return false;
+        }
+        self.update_buffers(mesh, None);
+        self.parts = Parts::new(&self.bvh);
+        true
+    }
+
+    #[inline(never)]
+    fn update_buffers(&mut self, mesh: &Mesh, ids: Option<&[[u32; 8]]>) {
+        const BATCH: usize = 4096;
+        par::chunks_mut(&mut self.tris, BATCH, |k, part| {
+            let base = k * BATCH;
+            for (i, t) in part.iter_mut().enumerate() {
+                if let Some(ids) = ids {
+                    t.id = ids[base + i];
+                }
+                let [v0, e1, e2] = packet0(mesh, &t.id);
+                (t.v0, t.e1, t.e2) = (v0, e1, e2);
+            }
+        });
+        if mesh.motion.is_empty() {
+            self.moves.clear();
+        } else {
+            self.moves.resize(self.tris.len(), [V3x8::zero(); 3]);
+            let tris = &self.tris;
+            par::chunks_mut(&mut self.moves, BATCH, |k, part| {
+                for (m, t) in part.iter_mut().zip(&tris[k * BATCH..]) {
+                    *m = packet_motion(mesh, &t.id);
+                }
+            });
+        }
+        let nv = mesh.p.len().min(mesh.n.len()).min(mesh.uv.len());
+        self.vertices.resize(nv, [0.0; 8]);
+        par::chunks_mut(&mut self.vertices, BATCH, |k, part| {
+            let base = k * BATCH;
+            for (i, v) in part.iter_mut().enumerate() {
+                let j = base + i;
+                let (p, n, uv) = (mesh.p[j], mesh.n[j], mesh.uv[j]);
+                *v = [p.x, p.y, p.z, uv[0], n.x, n.y, n.z, uv[1]];
+            }
+        });
     }
 
     fn filled(mesh: &Mesh, ids: Vec<[u32; 8]>, bvh: Bvh8) -> Index {
         let nowhere = [V3x8::zero(); 3];
         // Zeroed placeholder avoids dirtying pages before the parallel fill.
-        let tris = batched(ids.len(), Tri8::of(nowhere, [0; 8]), |k| Tri8::of(packet0(mesh, &ids[k]), ids[k]));
-        let moves = batched(if mesh.motion.is_empty() { 0 } else { ids.len() }, nowhere, |k| packet_motion(mesh, &ids[k]));
-        Index { vertices: vertices(mesh), tris, moves, parts: Parts::new(&bvh), bvh, strands: None }
+        let tris = vec![Tri8::of(nowhere, [0; 8]); ids.len()];
+        let mut idx = Index { vertices: vec![], tris, moves: vec![], parts: Parts::new(&bvh), bvh, strands: None };
+        idx.update_buffers(mesh, Some(&ids));
+        idx
     }
 
     fn from_strands(strands: &Strands) -> Index {
@@ -510,13 +594,24 @@ impl Shape {
 
     #[inline(always)]
     fn index_arc(&self) -> &Arc<Index> {
-        self.index.get_or_init(|| {
-            if let Some(s) = &self.strands {
-                return Arc::new(Index::from_strands(s));
+        self.index.get_or_init(|| self.build_index())
+    }
+
+    #[inline(never)]
+    fn build_index(&self) -> Arc<Index> {
+        if let Some(s) = &self.strands {
+            return Arc::new(Index::from_strands(s));
+        }
+        let moved = self.before.take().and_then(|b| match b.index.get() {
+            Some(idx) => idx.refit(&self.mesh),
+            None if Arc::strong_count(&b) == 1 => {
+                let (ids, bvh) = Index::build_topology(&b.mesh);
+                let mut cost = 0.0;
+                Some(Index::from_topology(ids, bvh, &self.mesh, &mut cost))
             }
-            let moved = self.before.take().and_then(|b| b.index().refit(&self.mesh));
-            Arc::new(moved.unwrap_or_else(|| Index::new(&self.mesh)))
-        })
+            None => b.index().refit(&self.mesh),
+        });
+        Arc::new(moved.unwrap_or_else(|| Index::new(&self.mesh)))
     }
 
     #[inline(always)]
@@ -542,6 +637,48 @@ impl Shape {
         Shape { before: Before(Mutex::new(Some(self.clone()))), ..Shape::new(mesh).roughly(self.rough) }
     }
 
+    /// Build a shape whose BVH topology is laid out on `rest` (e.g. a flat sea
+    /// net), then immediately deformed by `edit` and refitted in place without
+    /// ever allocating packet buffers for `rest`.
+    #[inline(never)]
+    pub fn from_rest(mut rest: Mesh, base_cost: &mut f32, edit: &mut dyn FnMut(&mut Mesh)) -> Shape {
+        let (ids, bvh) = Index::build_topology(&rest);
+        edit(&mut rest);
+        let index = Index::from_topology(ids, bvh, &rest, base_cost);
+        let shape = Shape::new(rest);
+        let _ = shape.index.set(Arc::new(index));
+        shape
+    }
+
+    /// Edit this shape's vertices/normals/motion in place (keeping connectivity)
+    /// and refit its existing BVH index in place without allocating a second copy.
+    #[inline(never)]
+    pub fn update_in_place(&mut self, base_cost: &mut f32, edit: &mut dyn FnMut(&mut Mesh)) {
+        edit(&mut self.mesh);
+        self.bounds = self.mesh.bounds();
+        self.key.take();
+        self.plain.take();
+        self.runs.take();
+        self.volumes.take();
+        self.before.take();
+        let rebuild = match self.index.get_mut().and_then(Arc::get_mut) {
+            Some(idx) => {
+                if *base_cost <= 0.0 {
+                    *base_cost = idx.bvh.cost();
+                }
+                if !idx.refit_in_place(&self.mesh, *base_cost) {
+                    *idx = Index::new(&self.mesh);
+                    *base_cost = idx.bvh.cost();
+                }
+                false
+            }
+            None => true,
+        };
+        if rebuild {
+            self.index.take();
+        }
+    }
+
     /// The same shape on its way to `end`, where it is when the shutter
     /// closes. `None` if it stays, or if `end` is another shape.
     pub fn towards(self: &Arc<Shape>, end: &Mesh) -> Option<Shape> {
@@ -550,7 +687,13 @@ impl Shape {
             return None;
         }
         let motion = m.p.iter().zip(&end.p).map(|(a, b)| *b - *a).collect();
-        Some(self.moved(Mesh { motion, ..m.clone() }))
+        let before = self
+            .index
+            .get()
+            .is_none()
+            .then(|| self.before.0.lock().expect("nobody fails while he holds it").clone())
+            .flatten();
+        Some(before.as_ref().unwrap_or(self).moved(Mesh { motion, ..m.clone() }))
     }
 
     /// Shutter-interval interpolation towards `end`, supporting both meshes
@@ -824,12 +967,19 @@ impl World {
         unindexed.sort_unstable_by_key(|s| *s as *const Shape);
         unindexed.dedup_by(|a, b| std::ptr::eq(*a, *b));
         let (moved, fresh): (Vec<&Shape>, Vec<&Shape>) = unindexed.into_iter().partition(|s| s.has_moved());
-        par::for_each(fresh.len(), |k| {
-            fresh[k].index();
-        });
-        par::for_each(moved.len(), |k| {
-            moved[k].index();
-        });
+        // Heavy meshes already parallelise inside Index::new/refit; building them on
+        // the caller thread keeps large index allocations out of transient worker arenas.
+        let build_all = |shapes: Vec<&Shape>| {
+            let mut light = Vec::new();
+            for s in shapes {
+                if s.mesh.tri.len() >= 8_192 { s.index(); } else { light.push(s); }
+            }
+            par::for_each(light.len(), |k| {
+                light[k].index();
+            });
+        };
+        build_all(fresh);
+        build_all(moved);
         let ways = batched(there.len(), (0, [Aabb::EMPTY; 2]), |k| (there[k], items[there[k] as usize].way()));
         let (moving, still): (Vec<_>, Vec<_>) = ways.into_iter().partition(|(_, way)| leaves(way));
         let has_no_shadow = still.iter().any(|&(i, _)| items[i as usize].no_shadow);
@@ -1579,5 +1729,99 @@ mod tests {
             if met { hits += 1; } else { misses += 1; }
         }
         assert!(hits > 100 && misses > 100);
+    }
+
+    #[test]
+    fn update_in_place_refits_index_and_matches_fresh_shape() {
+        // Subdivide into a 6x6 grid so the BVH has multiple internal nodes.
+        let mut m = Mesh::default();
+        let n = 7usize;
+        for j in 0..n {
+            for i in 0..n {
+                m.push(v3(i as f32 * 2.0 - 6.0, 0.0, j as f32 * 2.0 - 6.0), V3::Y, [i as f32, j as f32]);
+            }
+        }
+        for j in 0..n - 1 {
+            for i in 0..n - 1 {
+                let k = (j * n + i) as u32;
+                m.quad(k, k + n as u32, k + n as u32 + 1, k + 1);
+            }
+        }
+        let mut deform = |mesh: &mut Mesh| {
+            mesh.motion = vec![V3::ZERO; mesh.p.len()];
+            for (k, p) in mesh.p.iter_mut().enumerate() {
+                let dy = 0.4 * (p.x * 0.5).sin() * (p.z * 0.5).cos();
+                p.y = dy;
+                mesh.motion[k] = v3(0.0, 0.15, 0.0);
+            }
+        };
+        let mut from_rest_cost = 0.0;
+        let from_rest = Shape::from_rest(m.clone(), &mut from_rest_cost, &mut deform);
+        let moved = Arc::new(Shape::new(m.clone())).moved(from_rest.mesh.clone());
+        let mut shape = Shape::new(m);
+        let old_ptr: *const Index = shape.index();
+        let mut base_cost = 0.0;
+        shape.update_in_place(&mut base_cost, &mut deform);
+        assert_eq!(shape.index() as *const Index, old_ptr, "index must be refitted in place without reallocating");
+        assert!(base_cost > 0.0 && (from_rest_cost - base_cost).abs() < 1e-4);
+        let mut rng = Rng::new(99);
+        let mut hits = 0;
+        for _ in 0..500 {
+            let o = v3(rng.range(-8.0, 8.0), 5.0, rng.range(-8.0, 8.0));
+            let d = v3(rng.range(-0.3, 0.3), -1.0, rng.range(-0.3, 0.3)).norm();
+            for s in [0.0f32, 0.5] {
+                let (mut r1, mut r2, mut r3) = (
+                    Ray { o, d, tmin: 1e-4, tmax: 50.0 },
+                    Ray { o, d, tmin: 1e-4, tmax: 50.0 },
+                    Ray { o, d, tmin: 1e-4, tmax: 50.0 },
+                );
+                let (h1, _) = shape.index().hit(&mut r1, s);
+                let (h2, _) = from_rest.index().hit(&mut r2, s);
+                let (h3, _) = moved.index().hit(&mut r3, s);
+                assert_eq!(h1, h2);
+                assert_eq!(h2, h3);
+                assert_eq!(r1.tmax, r2.tmax);
+                assert_eq!(r2.tmax, r3.tmax);
+                if h1.is_some() {
+                    hits += 1;
+                }
+            }
+        }
+        assert!(hits > 200);
+    }
+
+    #[test]
+    fn towards_skips_unindexed_intermediate_and_lone_rest_index() {
+        let mut m0 = Mesh::default();
+        for j in 0..5usize {
+            for i in 0..5usize {
+                m0.push(v3(i as f32, 0.0, j as f32), V3::Y, [0.0; 2]);
+            }
+        }
+        for j in 0..4usize {
+            for i in 0..4usize {
+                let k = (j * 5 + i) as u32;
+                m0.quad(k, k + 5, k + 6, k + 1);
+            }
+        }
+        let shift = |dy: f32| {
+            let mut m = m0.clone();
+            m.p.iter_mut().for_each(|p| p.y += dy);
+            m
+        };
+        let first = Arc::new(Shape::new(m0.clone()));
+        let mid = Arc::new(first.moved(shift(0.2)));
+        let end = shift(0.4);
+        let exposed = mid.towards(&end).expect("moved");
+        let _ = exposed.index();
+        assert!(mid.index.get().is_none(), "intermediate moved shape must not build a dead index");
+        // A lone unindexed base (strong_count == 1) builds directly from topology without indexing base.
+        let lone_shifted = shift(0.3);
+        let lone_base = Arc::new(Shape::new(m0));
+        let lone_weak = Arc::downgrade(&lone_base);
+        let lone_moved = lone_base.moved(lone_shifted);
+        drop(lone_base);
+        let _ = lone_moved.index();
+        assert!(lone_weak.upgrade().is_none());
     }
 }

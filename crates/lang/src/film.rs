@@ -1540,6 +1540,19 @@ impl Stage<'_> {
         Story { acts: self.acts(), things: stills.each_ref().map(|s| &s.things[..]), own, start, dur }.events()
     }
 
+    /// Release cached shot geometry once no more frames of this shot will be built.
+    /// When `keep_shapes` is false (last shot of the run), static shape caches are
+    /// dropped as well so they do not overlap denoising.
+    pub fn release_shot(&mut self, keep_shapes: bool) {
+        self.cache.new_shot();
+        self.cache.forget_unused();
+        self.script = Names::new();
+        self.first = Names::new();
+        if !keep_shapes {
+            self.cache.shapes = crate::shape::Shapes::default();
+        }
+    }
+
     /// What the titles say.
     pub fn says(&mut self) -> Vec<String> {
         let start = self.film.shots[self.shot].start;
@@ -1626,13 +1639,16 @@ impl Stage<'_> {
         }
         let last = self.instant(close, None)?;
         let (mut a, b) = (first.scene, last.scene);
+        let b_time = b.time;
         expose(&mut a.items, &b.items);
+        drop(b);
+        self.cache.shapes.clear_heavy_passing();
         if let Some(wind) = &self.breeze {
             stir(&mut a.items, wind, &self.viewpoint, [open, close].map(|t| start + t));
         }
         let drift = [&first.names, &last.names].map(|n| self.rig.drift(n, &self.first));
         a.camera = first.rig.camera(open, &last.rig, close, drift);
-        a.time = (a.time + b.time) * 0.5;
+        a.time = (a.time + b_time) * 0.5;
         a.exposure = close - open;
         Ok((a, cast))
     }

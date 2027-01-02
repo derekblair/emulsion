@@ -168,8 +168,10 @@ impl Light {
     /// Let `peak` hold the two brightest samples of a pixel, this one too.
     pub(crate) fn keep_brightest(&mut self, px: usize, mut c: V3) {
         for p in &mut self.peak {
-            if c.strength() > p[px].strength() {
-                std::mem::swap(&mut c, &mut p[px]);
+            if let Some(slot) = p.get_mut(px) {
+                if c.strength() > slot.strength() {
+                    std::mem::swap(&mut c, slot);
+                }
             }
         }
     }
@@ -214,7 +216,7 @@ impl Seen {
     /// The same for all that have been added to the pixel `k` of `more`.
     pub(crate) fn add_all(&mut self, px: usize, more: &Seen, k: usize) {
         self.light.mean[px] += more.light.mean[k];
-        more.light.peak.iter().for_each(|p| self.light.keep_brightest(px, p[k]));
+        more.light.peak.iter().filter_map(|p| p.get(k)).for_each(|&c| self.light.keep_brightest(px, c));
         self.var[px] += more.var[k];
     }
 }

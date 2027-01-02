@@ -100,15 +100,21 @@ impl Bvh8 {
     /// The same tree around primitives that have moved: `leaf` tells the box
     /// of a payload. It stays a good tree while neighbours stay neighbours.
     pub fn refit(&self, leaf: impl Fn(u32) -> Aabb) -> Bvh8 {
-        self.refit_dyn(&leaf)
+        let mut out = self.clone();
+        out.refit_in_place(leaf);
+        out
+    }
+
+    /// Update all node boxes in place around primitives that have moved.
+    pub fn refit_in_place(&mut self, leaf: impl Fn(u32) -> Aabb) {
+        self.refit_in_place_dyn(&leaf);
     }
 
     #[inline(never)]
-    fn refit_dyn(&self, leaf: &dyn Fn(u32) -> Aabb) -> Bvh8 {
-        let mut nodes = self.nodes.clone();
-        let mut around = vec![Aabb::EMPTY; nodes.len()];
+    fn refit_in_place_dyn(&mut self, leaf: &dyn Fn(u32) -> Aabb) {
+        let mut around = vec![Aabb::EMPTY; self.nodes.len()];
         // Nodes come before what hangs below them.
-        for (k, node) in nodes.iter_mut().enumerate().rev() {
+        for (k, node) in self.nodes.iter_mut().enumerate().rev() {
             for i in 0..WIDE {
                 // Places left empty have a box turned inside out.
                 if node.b[0][i] > node.b[1][i] {
@@ -120,7 +126,7 @@ impl Bvh8 {
                 around[k] = around[k].union(&b);
             }
         }
-        Bvh8 { nodes, bounds: around.first().copied().unwrap_or(Aabb::EMPTY) }
+        self.bounds = around.first().copied().unwrap_or(Aabb::EMPTY);
     }
 
     /// How many boxes a ray meets on average that meets the whole.

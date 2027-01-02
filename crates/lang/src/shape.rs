@@ -58,6 +58,15 @@ impl Shapes {
         self.moving = 0;
     }
 
+    /// Release large per-instant pre-motion meshes once an exposure has been built.
+    pub(crate) fn clear_heavy_passing(&mut self) {
+        if self.moving > 100_000 {
+            self.passing[0].clear();
+            self.passing[1].clear();
+            self.moving = 0;
+        }
+    }
+
     /// Is there room for so many triangles more?
     fn holds(&self, more: usize) -> bool {
         self.held + self.sown + STAGES * self.moving + more <= limits::TRIANGLES

@@ -87,6 +87,7 @@ mat wood color=rgb(.31,.17,.08) gloss=.36 grow=.2 ring=.4 late=.35 rows=.4 pore=
   young = rows*smooth(.65,.18,early)*smooth(0,.18,early)*own
   v = sfbm((q.x/long,q.y*fine,q.z*fine)+5,2,.7)
   edge = .62-.6*fill-.5*(young-.35*rows)
+  pore = clamp(pore,0,1.6)
   pores = pore*smooth(edge,edge+.13,v)
   tone = streak*(1.1*shade+1.2*group)
   side = min(abs(fract(b)-lo),abs(fract(b)-hi))*broad
@@ -1062,18 +1063,19 @@ mod dusty k=.5
   rough = mix(rough,.95,m)
   sheen = mix(sheen,.25,m)
 
-// Rubbed away where hands and corners meet it, and knocked here and there.
-// Metal is too hard to wear pale and takes only shallow dents.
+// Rubbed away where hands and corners meet it, with scuffs and edge knocks.
+// Metal is too hard to wear pale and takes only shallow marks.
 mod worn k=.5
   soft = 1-metal
   w = sfbm(p*.6+id*20,6)
   m = clamp(1.6*k*(smooth(.3,4,curve+1.6*w)+.3*smooth(.1,.7,w)))
-  nick = 1.6*k*smooth(.15,.5,spots(p*1.4+id*20,4))*smooth(-.1,.5,w+.1*curve)
+  scuff = clamp(k*(scratch(p*.35+id*20)+.7*scratch(p*.85+id*20+7))*smooth(-.15,.55,w+.15*curve))
+  knock = clamp(1.6*k*smooth(.35,2.2,curve+.35*w)*smooth(.12,.48,sfbm(p*1.1+id*20+slow(.45*sfbm(p*2.6+id*20,3)),3)))
   pale = dot(color,(.3,.6,.1))*.6+.05
-  color = mix(color,color*.75+pale,m*soft)*(1-.35*nick*soft)
-  coat = coat*(1-.8*m)
-  rough = mix(rough,.55,.6*m*soft)*(1+.3*m*metal)
-  bump = bump+.003*m*sfbm(p*6,3)*(.3+.7*soft)-.03*nick*(.12+.88*soft)
+  color = mix(color,color*.75+pale,clamp(m+.45*scuff)*soft)*(1-.25*knock*soft)
+  coat = coat*(1-.8*m)*(1-.6*scuff)
+  rough = mix(rough,.55,.6*m*soft)*(1+.3*m*metal)+.22*scuff+.18*knock*soft
+  bump = bump+.0025*m*sfbm(p*6,3)*(.3+.7*soft)-.0045*scuff*(.35+.65*soft)-.010*knock*(.15+.85*soft)
 
 // Hairlines every way, a few of them deep.
 mod scratched k=.5
