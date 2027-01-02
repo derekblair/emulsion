@@ -13,7 +13,7 @@ use crate::neighbours::Curve;
 use crate::path::surface::{look_up, surface, Faces};
 use crate::path::GROUP;
 use crate::prepare::Prepared;
-use em_base::hash::{combine, unit};
+use em_base::hash::combine;
 use em_base::{Fx8, Mx8, V3x8, LANES, V3};
 use em_field::Machine;
 use em_geo::{Hit, Ray};
@@ -223,11 +223,12 @@ impl Follower<'_> {
     /// Queue a branch, thinning out faint ones.
     fn keep(&mut self, mut b: Beam, full: f32, way: u32) {
         b.key = combine(b.key, way);
+        b.lot.turn(way);
         let share = b.power.luma() / (full * FAINT);
+        if !b.lot.stays(share) {
+            return;
+        }
         if share < 1.0 {
-            if unit(b.key) >= share {
-                return;
-            }
             b.stand_in(share);
         }
         self.next.push((b, full));

@@ -3,6 +3,7 @@
 //! own blur, or than the picture can show.
 
 use super::aim::Window;
+use super::beam::Lot;
 use super::follow::{follow, Landing};
 use crate::matter::Sight;
 use crate::prepare::Prepared;
@@ -18,6 +19,11 @@ const TILE: f32 = 10.0;
 const PROBE: u32 = 2;
 /// Most cells along the side of a tile.
 const FINEST: f32 = 64.0;
+/// How finely a tile may be divided. Few steps, far apart: how many beams a tile
+/// gets depends on the camera and on the glass around, and every other number
+/// lays a new lattice. That shows where light has been through glass so often
+/// that its beams land far apart.
+const STEPS: [u32; 12] = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64];
 /// Widest distance between beams relative to what blurs them.
 const GAP: f32 = 0.6;
 /// Beams followed together.
@@ -32,6 +38,8 @@ pub struct Cast {
     tiles: [usize; 2],
     /// Cells along the side of each tile.
     fine: Vec<u32>,
+    /// Pixels across the window.
+    wide: f32,
 }
 
 impl Cast {
@@ -40,7 +48,11 @@ impl Cast {
         let long = window.size[0].max(window.size[1]);
         let side = long / (long / (px * TILE)).clamp(TILES.0, TILES.1);
         let tiles = window.size.map(|s| (s / side).ceil().max(1.0) as usize);
-        Cast { window, light, item, tiles, fine: vec![PROBE; tiles[0] * tiles[1]] }
+        Cast { window, light, item, tiles, fine: vec![PROBE; tiles[0] * tiles[1]], wide: long / px }
+    }
+
+    pub fn wide(&self) -> f32 {
+        self.wide
     }
 
     pub fn cells(&self) -> u64 {
@@ -85,6 +97,7 @@ impl Cast {
     pub fn scale(&mut self, k: f32) {
         self.fine.iter_mut().for_each(|m| *m = (*m as f32 * k).round().max(1.0) as u32);
         self.smooth();
+        self.fine.iter_mut().for_each(|m| *m = step(*m));
     }
 
     /// Step resolution down by at most half across each tile edge.
@@ -118,6 +131,7 @@ impl Cast {
                 if let Some(mut b) = self.window.beam((x + i * k) * w, (y + j * k) * h, k * w, k * h) {
                     b.tile = t as u32;
                     b.key = hash::combine(hash::combine(key, t as u32), c);
+                    b.lot = Lot::new((t % self.tiles[0]) as u32 * m + c % m, (t / self.tiles[0]) as u32 * m + c / m, key);
                     b.s = hash::unit(hash::combine(b.key, 0x5eed));
                     beams.push(b);
                 }
@@ -133,10 +147,33 @@ impl Cast {
     }
 }
 
+/// `x` in steps of a factor of the root of two, rounded down.
+pub fn coarse(x: f32) -> f32 {
+    ((x.log2() * 2.0).floor() * 0.5).exp2()
+}
+
+/// The next of the `STEPS` that is no smaller than `m`.
+fn step(m: u32) -> u32 {
+    STEPS.into_iter().find(|s| *s >= m).unwrap_or(m)
+}
+
+/// A number for every cast, from its body and its light and not from its place in
+/// the list: where one body leaves the picture, the beams of the others stay.
+fn keys(casts: &[Cast], seed: u32) -> Vec<u32> {
+    let mut seen = std::collections::HashMap::new();
+    let number = |c: &Cast| {
+        let n = seen.entry((c.item, c.light)).or_insert(0);
+        *n += 1;
+        [c.item, c.light, *n].into_iter().fold(seed, hash::combine)
+    };
+    casts.iter().map(number).collect()
+}
+
 /// Send every beam of `casts` and return where they landed, by cast. Beams run
 /// through the middle of their cells so that the lattice rests from frame to
 /// frame, unless a `seed` moves it.
-pub fn send(r: &Prepared, casts: &[Cast], seed: Option<u32>) -> Vec<Vec<Landing>> {
+/// `each` makes what is kept of those that were followed together.
+pub fn send<T: Send>(r: &Prepared, casts: &[Cast], seed: Option<u32>, each: impl Fn(Vec<Landing>) -> Vec<T> + Sync) -> Vec<Vec<T>> {
     let mut jobs: Vec<(usize, Range<usize>)> = vec![];
     for (k, c) in casts.iter().enumerate() {
         let (mut start, mut n) = (0, 0);
@@ -148,13 +185,53 @@ pub fn send(r: &Prepared, casts: &[Cast], seed: Option<u32>) -> Vec<Vec<Landing>
             }
         }
     }
+    let keys = keys(casts, seed.unwrap_or(0) ^ 0xca57);
     let landed = par::map(jobs.len(), |i| {
         let (k, tiles) = &jobs[i];
-        let key = hash::combine(seed.unwrap_or(0) ^ 0xca57, *k as u32);
+        let key = keys[*k];
         let at = seed.map_or([0.5; 2], |_| [1, 2].map(|i| hash::unit(hash::combine(key, i))));
-        casts[*k].send(r, tiles.clone(), key, at)
+        each(casts[*k].send(r, tiles.clone(), key, at))
     });
-    let mut out: Vec<Vec<Landing>> = casts.iter().map(|_| vec![]).collect();
+    let mut out: Vec<Vec<T>> = casts.iter().map(|_| vec![]).collect();
     jobs.iter().zip(landed).for_each(|((k, _), l)| out[*k].extend(l));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::aim::patches;
+    use super::*;
+    use em_base::Aabb;
+    use em_scene::{Light, LightShape};
+
+    /// Other glass that rolls into the picture takes a share of the beams. The
+    /// lattice of glass that lies still must not follow every such change.
+    #[test]
+    fn a_lattice_rests_while_the_share_of_beams_changes_a_little() {
+        let body = Aabb::new(V3::splat(-1.0), V3::splat(1.0)).corners();
+        let sun = Light::new(LightShape::Sun { dir: V3::new(0.3, 0.8, 0.2).norm(), angle: 0.005 }, V3::splat(1.0));
+        let window = Window::new(patches(&sun, V3::ZERO, 0.1)[0], &body).unwrap();
+        let lattice = |k: f32| {
+            let mut c = Cast::new(window.clone(), 0, 0, 0.02);
+            c.fine.iter_mut().for_each(|m| *m = 22);
+            c.scale(k);
+            c.fine
+        };
+        let some: Vec<_> = (0..40).map(|i| lattice(0.5 + 0.0125 * i as f32)).collect();
+        let new = some.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(new <= 2, "{new} new lattices while the share of beams doubles");
+        assert!(some[39][0] >= some[0][0] * 3 / 2, "and yet it grows finer with more beams");
+    }
+
+    /// A bubble in one marble leaves the picture: the beams of the others stay.
+    #[test]
+    fn glass_keeps_its_beams_when_other_glass_leaves() {
+        let body = Aabb::new(V3::splat(-1.0), V3::splat(1.0)).corners();
+        let sun = Light::new(LightShape::Sun { dir: V3::Y, angle: 0.005 }, V3::splat(1.0));
+        let window = Window::new(patches(&sun, V3::ZERO, 0.1)[0], &body).unwrap();
+        let some = |items: &[u32]| keys(&items.iter().map(|&i| Cast::new(window.clone(), 0, i, 0.02)).collect::<Vec<_>>(), 1);
+        let (all, fewer) = (some(&[3, 5, 7, 7]), some(&[3, 7, 7]));
+        assert!(all[2..] == fewer[1..] && all[0] == fewer[0]);
+        assert!(all[2] != all[3], "two windows of a body differ");
+    }
 }

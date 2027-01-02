@@ -6,7 +6,7 @@
 
 use crate::bodies::Inside;
 use crate::neighbours::{Bend, Curve, Hues, Neighbours};
-use em_base::V3;
+use em_base::{hash, V3};
 
 #[derive(Copy, Clone)]
 pub struct Beam {
@@ -22,6 +22,8 @@ pub struct Beam {
     pub inside: Inside,
     /// Names the beam in random decisions.
     pub key: u32,
+    /// Decides whether it goes on where there are more faint beams than it takes.
+    pub lot: Lot,
     /// The tile of the window it came through.
     pub tile: u32,
     /// Reflections and refractions so far.
@@ -36,12 +38,45 @@ pub struct Beam {
     pub slows: f32,
 }
 
+/// Draws those who stay from many neighbours so that they lie evenly apart, and
+/// each can stand in for the same piece around it. Drawn blindly they would lie in
+/// heaps with holes between, other ones in every frame.
+#[derive(Clone, Copy, Default)]
+pub struct Lot {
+    at: f32,
+    way: u32,
+}
+
+impl Lot {
+    /// The lot of the beam through cell `x`, `y` of a lattice with the name `key`.
+    pub fn new(x: u32, y: u32, key: u32) -> Lot {
+        // Steps of the plastic number, which fill a square evenly for every share.
+        let at = x.wrapping_mul(0xc13f_a9a9).wrapping_add(y.wrapping_mul(0x91e1_0da5));
+        Lot { at: (at >> 8) as f32 / (1 << 24) as f32, way: key }
+    }
+
+    /// The beam takes one of several ways, like its neighbours.
+    pub fn turn(&mut self, way: u32) {
+        self.way = hash::combine(self.way, way);
+    }
+
+    /// Is it among the `share` that stays?
+    pub fn stays(&mut self, share: f32) -> bool {
+        if share >= 1.0 {
+            return true;
+        }
+        let u = (self.at + hash::unit(self.way)).fract();
+        self.at = u / share.max(1e-30);
+        u < share
+    }
+}
+
 impl Beam {
     /// A beam that sets out from `o`.
     pub fn new(o: V3, d: V3, dp: [V3; 4], dd: [V3; 4], power: V3) -> Beam {
         let inside = Inside::AIR;
         let hues = Hues { dp: [V3::ZERO], dd: [V3::ZERO] };
-        Beam { o, d, near: Neighbours { dp, dd }, hues, power, s: 0.0, inside, key: 0, tile: 0, bends: 0, leg: 0.0, longer: [0.0; 4], way: 0.0, slows: 1.0 }
+        Beam { o, d, near: Neighbours { dp, dd }, hues, power, s: 0.0, inside, key: 0, lot: Lot::default(), tile: 0, bends: 0, leg: 0.0, longer: [0.0; 4], way: 0.0, slows: 1.0 }
     }
 
     /// Travel `t` without meeting anything that matters.
@@ -115,6 +150,25 @@ impl Beam {
 mod tests {
     use super::*;
     use em_base::v3;
+
+    /// Of a lattice of beams one in forty stays, in two draws: nowhere a hole.
+    #[test]
+    fn those_who_stay_lie_evenly_apart() {
+        let n = 120i32;
+        let stays = |x: i32, y: i32| {
+            let mut lot = Lot::new(x as u32, y as u32, 7);
+            lot.turn(2);
+            let first = lot.stays(0.125);
+            lot.turn(3);
+            first && lot.stays(0.2)
+        };
+        let all: Vec<(i32, i32)> = (0..n * n).map(|i| (i % n, i / n)).filter(|&(x, y)| stays(x, y)).collect();
+        assert!((all.len() as f32 / (n * n) as f32 * 40.0 - 1.0).abs() < 0.1, "{} stay", all.len());
+        let hole = (10..n - 10).flat_map(|y| (10..n - 10).map(move |x| (x, y))).map(|(x, y)| all.iter().map(|a| (a.0 - x).pow(2) + (a.1 - y).pow(2)).min().unwrap());
+        // Blindly drawn, the widest hole is more than twice as wide.
+        let widest = (hole.max().unwrap() as f32).sqrt();
+        assert!(widest < 1.3 * 40f32.sqrt(), "a hole of {widest} cells");
+    }
 
     /// Refract into a glass ball, reflect once inside, refract out, and land
     /// on a plane. Returns the landing point.

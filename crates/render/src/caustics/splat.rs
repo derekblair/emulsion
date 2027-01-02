@@ -50,12 +50,12 @@ impl Splat {
     /// Append the footprints of a beam where it landed, blurred by `blur` cm:
     /// one, or one for each spectral band if its colours have parted. Of beams
     /// fainter than `faint` only some are kept, each standing for others like
-    /// it; `u` decides.
+    /// it.
     #[inline(never)]
-    pub fn landed(landing: &Landing, blur: f32, faint: f32, u: f32, out: &mut Vec<Splat>) {
+    pub fn landed(landing: &Landing, blur: f32, faint: f32, out: &mut Vec<Splat>) {
         let whole = Splat::new(landing, blur, V3::ZERO, V3::ZERO);
         let share = (whole.flux.luma() / faint).min(1.0);
-        if u >= share {
+        if !{ landing.beam.lot }.stays(share) {
             return;
         }
         let inv = 1.0 / share;

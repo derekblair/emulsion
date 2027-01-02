@@ -36,8 +36,16 @@ use std::sync::OnceLock;
 
 /// Widest patch of a light, in radians from its middle as seen from the glass.
 const WIDEST: f32 = 0.15;
-/// Most beams to send, per pixel of the picture or square of pixels.
+/// Most beams to send for one body, per pixel of the picture or square of pixels.
 const BEAMS: f32 = 0.25;
+/// Where there is more glass than that, all of it shares as many beams as so many
+/// bodies may have.
+const MANY: f32 = 2.0;
+/// Most beams are right for so few paths per pixel. A picture with more shows finer
+/// light, and has so many times as many beams at most: where light has been through
+/// several glasses that move, too few make its pattern jump from frame to frame.
+const FEW: f32 = 4.0;
+const MORE: f32 = 4.0;
 /// How much closer they lie, along both axes, in a reference.
 const EXACT: f32 = 3.0;
 /// Pixels a body must cover for its caustics to be worth following.
@@ -125,17 +133,28 @@ impl Caustics {
             n > 1.01 && refracted_seen(r, eye, b.o, entry.y, n)
         };
         let blur = |p: V3, in_view: bool| r.view.pixel(p) * grain * BLUR * if in_view { 1.0 } else { UNSEEN };
-        let first = cast::send(r, &casts, None);
+        let first = cast::send(r, &casts, None, |some| some);
         casts.iter_mut().zip(&first).for_each(|(c, landed)| c.refine(landed, sees, blur));
-        let cells: u64 = casts.iter().map(|c| c.cells()).sum();
-        let most = (squares.len() as f32 * BEAMS).clamp(1e4, 6e5);
+        // What a body gets depends on how large it is and on how much glass there is,
+        // not on what the rest of it asks for: that changes whenever some of it
+        // rolls into the picture, and the light behind glass that lies still would
+        // be drawn anew every time.
+        let paths = set.spp as f32 / (squares.side * squares.side) as f32;
+        let most = (squares.len() as f32 * BEAMS * (paths / FEW).clamp(1.0, MORE)).clamp(1e4, 2.4e6);
+        let all: f32 = casts.iter().map(Cast::wide).sum();
         let fine = set.caustics * if set.exact { EXACT } else { 1.0 };
-        casts.iter_mut().for_each(|c| c.scale(fine * (most / cells as f32).sqrt().min(1.0)));
-        let landed = cast::send(r, &casts, set.exact.then_some(set.seed));
-        let mut splats = Vec::new();
-        for l in landed.into_iter().flatten() {
-            Splat::landed(&l, 0.1 * blur(l.beam.o, sees(&l.beam)), r.lights.level(l.beam.o) * DIM, hash::unit(l.beam.key), &mut splats);
+        for c in &mut casts {
+            let mine = most * (MANY * c.wide() / all).min(1.0);
+            c.scale(fine * cast::coarse(mine / c.cells() as f32).sqrt().min(1.0));
         }
+        let landed = cast::send(r, &casts, set.exact.then_some(set.seed), |some| {
+            let mut splats = vec![];
+            for l in &some {
+                Splat::landed(l, 0.1 * blur(l.beam.o, sees(&l.beam)), r.lights.level(l.beam.o) * DIM, &mut splats);
+            }
+            splats
+        });
+        let splats = landed.into_iter().flatten().collect();
         Caustics { splats: Splats::new(splats), cells: Cells::new(squares.len() * 4), ages: OnceLock::new(), grain, owned, items }
     }
 
