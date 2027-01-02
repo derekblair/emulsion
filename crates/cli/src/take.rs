@@ -1,8 +1,10 @@
 //! One shot being filmed, from its statements to finished pictures.
 //!
-//! For light scenes the next frame is built while the current one is traced;
-//! tracing and denoising run in turn on the same worker so their working sets
-//! never overlap.
+//! Three things happen at once: the scene of one frame is built while the
+//! frame before it is traced and the ones before that are cleaned and
+//! developed. So whatever one of them cannot spread over all threads keeps
+//! no thread waiting. Large pictures go through them one after another
+//! instead, so that what each needs is never in memory together.
 
 use crate::answer::{Answer, Wrong};
 use crate::clock::Clock;
@@ -15,12 +17,11 @@ use em_base::V3;
 use em_lang::{Cache, Stage};
 use em_post::denoise::REACH;
 use em_post::{denoise, develop, fade, still, titles, Exposure, Plate};
-use em_render::{render as trace, Settings, ShotCache};
+use em_render::{render as trace, Frame, Settings, ShotCache};
 use em_scene::{Flight, Look, Scene, Title};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::mpsc::{sync_channel, Receiver, RecvError};
-use std::sync::{Condvar, Mutex};
+use std::sync::mpsc::sync_channel;
 use std::thread;
 
 pub struct Take<'a> {
@@ -39,6 +40,8 @@ const CARE: f32 = 8.0;
 /// Pixels of a picture up to which the frames of the trial may wait in memory for as
 /// long as it takes the film to come to them. Larger ones have to be among the next.
 const SMALL: usize = 600_000;
+/// Pixels of a picture from which memory counts for more than threads that wait.
+const LARGE: usize = 1_500_000;
 
 /// What lies over the picture of a frame.
 struct Slate {
@@ -54,7 +57,7 @@ impl<'a> Take<'a> {
     }
 
     /// Film `frames` and hand each finished picture, as code values, to `out`.
-    pub fn film(&mut self, frames: Range<usize>, clock: &Clock, answer: &Answer, mut out: impl FnMut(usize, &[V3]) -> Result<(), Wrong> + Send) -> Result<(), Wrong> {
+    pub fn film(&mut self, frames: Range<usize>, clock: &Clock, answer: &Answer, out: impl FnMut(usize, &[V3]) -> Result<(), Wrong> + Send) -> Result<(), Wrong> {
         if let Some(flight) = self.stage.flight().map_err(|e| self.source.report(e))? {
             return self.fly(&flight, frames, clock, answer, out);
         }
@@ -87,59 +90,42 @@ impl<'a> Take<'a> {
         let soon = taken.keys().next() <= traced.first().map(|f| f + REACH).as_ref();
         taken.retain(|f, _| traced.contains(f) && (soon || w * h <= SMALL));
         traced.retain(|f| !taken.contains_key(f));
-        let last_traced = traced.last().copied();
-        let gate = (Mutex::new(false), Condvar::new());
-        let gate_ref = &gate;
+        let shoot = move |f, scene: Scene, cache: &mut ShotCache| (clock.time("trace", || trace(&scene, cache, &effort::settings(f, (w, h), spp))), scene.look);
+        let (window, looks) = (Window::new(all), HashMap::new());
+        let cards = frames.zip(slates).map(|(f, slate)| (f, slate, shown.contains(&f)));
+        if w * h >= LARGE {
+            let (last, mut wrong) = (traced.last().copied(), None);
+            let mut traced = traced.into_iter();
+            let exposed = || {
+                let f = traced.next()?;
+                let scene = clock.time("scene", || stage.scene(f)).map_err(|e| wrong = Some(source.report(e))).ok()?;
+                if last != Some(f) {
+                    return Some(shoot(f, scene, &mut cache));
+                }
+                stage.release_shot(self.shot + 1 < film.shots.len());
+                Some(shoot(f, scene, &mut std::mem::take(&mut cache)))
+            };
+            let done = Lab { clock, exposure, taken, exposed, window, looks }.develop(cards, (w, h), out);
+            return wrong.map_or(done, Err);
+        }
         thread::scope(|s| {
-            let (build, built) = sync_channel::<(usize, Scene)>(1);
-            let lab = s.spawn(move || {
-                let mut lab = Lab {
-                    clock,
-                    exposure,
-                    taken,
-                    built,
-                    gate: gate_ref,
-                    pending_gate: false,
-                    cache,
-                    last_traced,
-                    size: (w, h),
-                    spp,
-                    window: Window::new(all),
-                    looks: HashMap::new(),
-                };
-                for (f, slate) in frames.zip(slates) {
-                    let mut px = match shown.contains(&f) {
-                        true => lab.picture(f, w, h),
-                        false => Some(vec![V3::ZERO; w * h]),
-                    };
-                    let Some(px) = &mut px else { break };
-                    clock.time("develop", || {
-                        titles(px, w, h, &slate.letters);
-                        fade(px, slate.fade);
-                    });
-                    out(f, px)?;
+            let (build, built) = sync_channel(1);
+            let (expose, exposed) = sync_channel(0);
+            s.spawn(move || {
+                for (f, scene) in built {
+                    if expose.send(shoot(f, scene, &mut cache)).is_err() {
+                        break;
+                    }
                 }
-                Ok(())
             });
-            let total = traced.len();
-            for (idx, f) in traced.into_iter().enumerate() {
+            let lab = s.spawn(move || Lab { clock, exposure, taken, exposed: || exposed.recv().ok(), window, looks }.develop(cards, (w, h), out));
+            for f in traced {
                 let scene = clock.time("scene", || stage.scene(f)).map_err(|e| source.report(e))?;
-                let wait = scene.is_heavy() && idx + 1 < total;
-                if wait {
-                    *gate.0.lock().unwrap() = true;
-                }
                 if build.send((f, scene)).is_err() {
                     break;
                 }
-                if wait {
-                    let mut busy = gate.0.lock().unwrap();
-                    while *busy {
-                        busy = gate.1.wait(busy).unwrap();
-                    }
-                }
             }
             drop(build);
-            stage.release_shot(self.shot + 1 < film.shots.len());
             lab.join().expect("pictures are finished without panicking")
         })
     }
@@ -175,62 +161,41 @@ impl<'a> Take<'a> {
     }
 }
 
-/// Where frames are traced, cleaned and developed, in the order they come in.
-struct Lab<'c> {
+/// Where frames are cleaned and developed, in the order they come in.
+struct Lab<'c, E> {
     clock: &'c Clock,
     /// None when nothing is to be seen.
     exposure: Option<Exposure>,
     /// Frames that were there before the film began. All others come in order.
     taken: Taken,
-    built: Receiver<(usize, Scene)>,
-    gate: &'c (Mutex<bool>, Condvar),
-    pending_gate: bool,
-    cache: ShotCache,
-    last_traced: Option<usize>,
-    size: (usize, usize),
-    spp: f32,
+    /// The next frame that was traced, or nothing if there will be none.
+    exposed: E,
     window: Window<Plate>,
     /// Looks of the frames in the window that are still to be developed.
     looks: HashMap<usize, Look>,
 }
 
-impl Drop for Lab<'_> {
-    fn drop(&mut self) {
-        let mut busy = self.gate.0.lock().unwrap();
-        *busy = false;
-        self.gate.1.notify_all();
+impl<E: FnMut() -> Option<(Frame, Look)>> Lab<'_, E> {
+    /// Hand every frame to `out`, those black that are not `shown`, until the camera stops.
+    fn develop(mut self, cards: impl Iterator<Item = (usize, Slate, bool)>, (w, h): (usize, usize), mut out: impl FnMut(usize, &[V3]) -> Result<(), Wrong>) -> Result<(), Wrong> {
+        for (f, slate, shown) in cards {
+            let mut px = if shown { self.picture(f, w, h) } else { Some(vec![V3::ZERO; w * h]) };
+            let Some(px) = &mut px else { break };
+            self.clock.time("develop", || {
+                titles(px, w, h, &slate.letters);
+                fade(px, slate.fade);
+            });
+            out(f, px)?;
+        }
+        Ok(())
     }
-}
 
-impl Lab<'_> {
     /// What the camera saw in frame `f`, or nothing if it has stopped before.
     fn picture(&mut self, f: usize, w: usize, h: usize) -> Option<Vec<V3>> {
-        let Lab { clock, exposure, taken, built, gate, pending_gate, cache, last_traced, size, spp, window, looks } = self;
-        let next = |f| -> Result<Plate, RecvError> {
-            if let Some((plate, look)) = taken.remove(&f) {
-                looks.insert(f, look);
-                return Ok(plate);
-            }
-            if *pending_gate {
-                *pending_gate = false;
-                let mut busy = gate.0.lock().unwrap();
-                if *busy {
-                    *busy = false;
-                    gate.1.notify_one();
-                }
-            }
-            let (got, scene) = built.recv()?;
-            debug_assert_eq!(got, f);
-            let (raw, look) = {
-                let raw = clock.time("trace", || trace(&scene, cache, &effort::settings(got, *size, *spp)));
-                (raw, scene.look)
-            };
-            if *last_traced == Some(got) {
-                *cache = ShotCache::new(None, 0);
-            }
-            let plate = clock.time("denoise", || Plate::new(&raw));
-            drop(raw);
-            *pending_gate = true;
+        let Lab { clock, exposure, taken, exposed, window, looks } = self;
+        let next = |f| -> Result<Plate, ()> {
+            let ready = |(raw, look): (Frame, Look)| (clock.time("denoise", || Plate::new(&raw)), look);
+            let (plate, look) = taken.remove(&f).or_else(|| exposed().map(ready)).ok_or(())?;
             looks.insert(f, look);
             Ok(plate)
         };
