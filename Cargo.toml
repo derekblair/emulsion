@@ -32,15 +32,19 @@ lto = "fat"
 panic = "abort"
 debug = 1
 
-# No ray ever waits for these: built for size, they take 2.3 MB off the program.
+# No ray ever waits for these: built for size, they take 3 MB off the program.
 # Checking a scene takes about a tenth longer for it, a sketch a fiftieth.
+# Not em-sim: cloth would take more than twice as long to fall.
 [profile.release.package]
-em-body = { opt-level = "s" }
-em-cli = { opt-level = "s" }
-em-files = { opt-level = "s" }
-em-lang = { opt-level = "s" }
-em-sound = { opt-level = "s" }
-em-type = { opt-level = "s" }
+em-body = { opt-level = "z" }
+em-cli = { opt-level = "z" }
+em-files = { opt-level = "z" }
+em-lang = { opt-level = "z" }
+em-paint = { opt-level = "z" }
+em-scene = { opt-level = "z" }
+em-solid = { opt-level = "z" }
+em-sound = { opt-level = "z" }
+em-type = { opt-level = "z" }
 
 # Fast edit loop: optimised code, incremental, no LTO.
 [profile.dev]
