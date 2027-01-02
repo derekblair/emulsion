@@ -3,7 +3,7 @@
 use crate::mesh::Mesh;
 use crate::world::{splat_xf, Hit, Motion, Placed, World};
 use em_base::simd::{columns8, Normals8, LANES};
-use em_base::{Fx8, V3x8, Xf8, V3};
+use em_base::{Fx8, Mx8, V3x8, Xf8, V3};
 
 /// Position, u, normal and v of a vertex: one row that loads in one go.
 pub(crate) type Vertex = [f32; 8];
@@ -32,20 +32,41 @@ pub struct Contact {
     pub t: V3x8,
     /// Typical length of an object unit in the world.
     pub scale: Fx8,
-    corners: [Corner; 3],
-    xf: Xf8,
-    normals: Normals8,
+    /// Bitmask of lanes that hit a strand coat (0 for ordinary meshes).
+    /// On strand lanes `corners[1].uv` stores `[hair_r, strand_id]`.
+    pub strand_bits: u8,
+    pub(crate) corners: [Corner; 3],
+    pub(crate) xf: Xf8,
+    pub(crate) normals: Normals8,
 }
 
 /// One corner of eight triangles, in object space.
 #[derive(Copy, Clone)]
-struct Corner {
-    p: V3x8,
-    n: V3x8,
-    uv: [Fx8; 2],
+pub(crate) struct Corner {
+    pub(crate) p: V3x8,
+    pub(crate) n: V3x8,
+    pub(crate) uv: [Fx8; 2],
 }
 
 impl Contact {
+    /// Lanes that hit a strand coat rather than a triangle mesh.
+    #[inline(always)]
+    pub fn is_strand(&self) -> Mx8 {
+        Mx8::from_bits(self.strand_bits as u32)
+    }
+
+    /// Hair cylinder radius in world cm (0 on triangle lanes).
+    #[inline(always)]
+    pub fn hair_r(&self) -> Fx8 {
+        if self.strand_bits != 0 { self.is_strand().select(self.corners[1].uv[0], Fx8::zero()) } else { Fx8::zero() }
+    }
+
+    /// Deterministic per-hair random value in [0, 1) on strand lanes.
+    #[inline(always)]
+    pub fn strand_id(&self) -> Fx8 {
+        self.corners[1].uv[1]
+    }
+
     /// World direction of an object-space normal, unit length.
     #[inline(always)]
     pub fn normal(&self, n: V3x8) -> V3x8 {
@@ -133,6 +154,14 @@ impl World {
     /// hold a real hit.
     #[inline]
     pub fn contact(&self, hits: [&Hit; LANES], s: Fx8) -> Contact {
+        if self.has_strands && hits.iter().any(|h| self.items[h.item as usize].shape.strands.is_some()) {
+            return self.contact_strands(hits, s);
+        }
+        self.contact_mesh(hits, s)
+    }
+
+    #[inline(always)]
+    pub(crate) fn contact_mesh(&self, hits: [&Hit; LANES], s: Fx8) -> Contact {
         let i0 = hits[0].item;
         let same = hits[1].item == i0
             && hits[2].item == i0
@@ -169,6 +198,7 @@ impl World {
             n: normals.apply(no),
             t: xf.vector(tangent),
             scale,
+            strand_bits: 0,
             corners,
             xf,
             normals,

@@ -7,6 +7,7 @@ use crate::contact::{vertices, Vertex};
 use crate::few::Runs;
 use crate::mesh::Mesh;
 use crate::plain::Plain;
+use crate::strands::{StrandIndex, Strands};
 use crate::Spring;
 use em_base::simd::fetch;
 use em_base::{par, v3, Aabb, Fx8, Mx8, Xf, Xf8, LANES, V3, V3x8};
@@ -42,10 +43,12 @@ const PARTED: f32 = 2.0;
 /// Change of `v0`, `e1` and `e2` of eight triangles over the shutter interval.
 type Tri8Motion = [V3x8; 3];
 
-/// An immutable mesh with its ray-tracing index. Built once, shared by every
-/// instance and every frame that uses it.
+/// An immutable mesh (or hair strand coat) with its ray-tracing index. Built
+/// once, shared by every instance and every frame that uses it.
 pub struct Shape {
     pub mesh: Mesh,
+    /// Optional hair/fur strand geometry traced directly as tapered capsules.
+    pub strands: Option<Arc<Strands>>,
     bounds: Aabb,
     /// What it was made from, or `Mesh::key` once somebody has asked for it.
     key: OnceLock<u64>,
@@ -74,7 +77,7 @@ impl Before {
     }
 }
 
-/// What rays need to find their way through a mesh.
+/// What rays need to find their way through a mesh or strand coat.
 #[derive(Clone)]
 pub(crate) struct Index {
     pub(crate) vertices: Vec<Vertex>,
@@ -83,6 +86,8 @@ pub(crate) struct Index {
     moves: Vec<Tri8Motion>,
     bvh: Bvh8,
     parts: Parts,
+    /// Present for hair/fur coats; `None` for every ordinary triangle mesh.
+    pub(crate) strands: Option<Box<StrandIndex>>,
 }
 
 /// Boxes around the parts of a shape, by centre and half size, eight side by
@@ -221,7 +226,12 @@ impl Index {
         // Zeroed placeholder avoids dirtying pages before the parallel fill.
         let tris = batched(ids.len(), Tri8::of(nowhere, [0; 8]), |k| Tri8::of(packet0(mesh, &ids[k]), ids[k]));
         let moves = batched(if mesh.motion.is_empty() { 0 } else { ids.len() }, nowhere, |k| packet_motion(mesh, &ids[k]));
-        Index { vertices: vertices(mesh), tris, moves, parts: Parts::new(&bvh), bvh }
+        Index { vertices: vertices(mesh), tris, moves, parts: Parts::new(&bvh), bvh, strands: None }
+    }
+
+    fn from_strands(strands: &Strands) -> Index {
+        let (si, bvh) = StrandIndex::new(strands);
+        Index { vertices: vec![], tris: vec![], moves: vec![], parts: Parts::new(&bvh), bvh, strands: Some(Box::new(si)) }
     }
 
     /// The first corner and both edges of the triangles in packet `k` at shutter
@@ -262,6 +272,9 @@ impl Index {
     /// with the distance left in `ray.tmax`; and how many steps it took.
     #[inline]
     fn hit(&self, ray: &mut Ray, s: f32) -> (Option<(f32, f32, u32)>, u32) {
+        if let Some(si) = &self.strands {
+            return si.hit(&self.bvh, ray, s);
+        }
         if !self.moves.is_empty() {
             return self.hit_deforming(ray, s);
         }
@@ -311,6 +324,9 @@ impl Index {
     /// is nearer than all before it. Returns `(steps, hit_any)`.
     #[inline(never)]
     fn hit_together(&self, rays: &mut Rays, waist: f32, s: &[f32; LANES], mut found: impl FnMut(usize, f32, f32, u32)) -> (u32, bool) {
+        if let Some(si) = &self.strands {
+            return si.hit_together(&self.bvh, rays, waist, s, found);
+        }
         let mut each = rays.each();
         let still = self.moves.is_empty();
         let mut any_hit = false;
@@ -382,6 +398,9 @@ impl Index {
 
     #[inline]
     fn blocked(&self, ray: &Ray, s: f32) -> bool {
+        if let Some(si) = &self.strands {
+            return si.blocked(&self.bvh, ray, s);
+        }
         if !self.moves.is_empty() {
             return self.blocked_deforming(ray, s);
         }
@@ -441,13 +460,31 @@ pub(crate) fn meet([v0, e1, e2]: [V3x8; 3], r: &Ray) -> (Mx8, Fx8, Fx8, Fx8) {
 impl Shape {
     pub fn new(mesh: Mesh) -> Shape {
         assert!(mesh.motion.is_empty() || mesh.motion.len() == mesh.p.len(), "one motion vector per vertex");
-        Shape { bounds: mesh.bounds(), mesh, key: OnceLock::new(), index: OnceLock::new(), before: Before::default(), plain: OnceLock::new(), rough: false, runs: OnceLock::new(), volumes: OnceLock::new() }
+        Shape { bounds: mesh.bounds(), mesh, strands: None, key: OnceLock::new(), index: OnceLock::new(), before: Before::default(), plain: OnceLock::new(), rough: false, runs: OnceLock::new(), volumes: OnceLock::new() }
+    }
+
+    /// A shape whose surface is a coat of curved strands rather than triangles.
+    pub fn from_strands(strands: Strands) -> Shape {
+        assert!(strands.motion.is_empty() || strands.motion.len() == strands.p.len(), "one motion vector per strand vertex");
+        let bounds = strands.bounds();
+        Shape { bounds, mesh: Mesh::default(), strands: Some(Arc::new(strands)), key: OnceLock::new(), index: OnceLock::new(), before: Before::default(), plain: OnceLock::new(), rough: false, runs: OnceLock::new(), volumes: OnceLock::new() }
+    }
+
+    pub fn has_surface(&self) -> bool {
+        !self.mesh.tri.is_empty() || self.strands.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn has_motion(&self) -> bool {
+        !self.mesh.motion.is_empty() || self.strands.as_ref().is_some_and(|s| !s.motion.is_empty())
     }
 
     /// By this one knows it again. Where it lies in memory tells nothing about it:
     /// another shape can lie there once it is let go.
     pub fn key(&self) -> u64 {
-        *self.key.get_or_init(|| self.mesh.key())
+        *self.key.get_or_init(|| match &self.strands {
+            Some(s) => s.key(),
+            None => self.mesh.key(),
+        })
     }
 
     /// The same with a `key` that no other shape has. It saves looking at all of
@@ -474,6 +511,9 @@ impl Shape {
     #[inline(always)]
     fn index_arc(&self) -> &Arc<Index> {
         self.index.get_or_init(|| {
+            if let Some(s) = &self.strands {
+                return Arc::new(Index::from_strands(s));
+            }
             let moved = self.before.take().and_then(|b| b.index().refit(&self.mesh));
             Arc::new(moved.unwrap_or_else(|| Index::new(&self.mesh)))
         })
@@ -511,6 +551,15 @@ impl Shape {
         }
         let motion = m.p.iter().zip(&end.p).map(|(a, b)| *b - *a).collect();
         Some(self.moved(Mesh { motion, ..m.clone() }))
+    }
+
+    /// Shutter-interval interpolation towards `end`, supporting both meshes
+    /// and deforming hair/fur strand coats.
+    pub fn towards_shape(self: &Arc<Shape>, end: &Shape) -> Option<Shape> {
+        if let (Some(a), Some(b)) = (&self.strands, &end.strands) {
+            return a.towards(b).map(Shape::from_strands);
+        }
+        self.towards(&end.mesh)
     }
 
     /// The same, but whatever gives way in it does so `k` times as much.
@@ -733,6 +782,8 @@ pub struct World {
     shadow_still: Option<Bvh8>,
     /// and over what goes away.
     moving: Moving,
+    /// True only when at least one placed shape carries hair/fur strands.
+    pub(crate) has_strands: bool,
 }
 
 /// Eight triangles of an item that lie side by side.
@@ -760,13 +811,13 @@ pub(crate) fn to_local(r: &Ray, inv: &Xf) -> Ray {
 impl World {
     pub fn new(items: Vec<Placed>) -> World {
         // What has no surface is nowhere, and has no bounds to sort it by.
-        let there = |i: &Placed| !i.apart && !i.shape.mesh.tri.is_empty();
+        let there = |i: &Placed| !i.apart && i.shape.has_surface();
         let there: Vec<u32> = (0..items.len() as u32).filter(|&i| there(&items[i as usize])).collect();
         // Build unique unindexed shapes side by side so `way()` and `hot`
         // never contend on `OnceLock`; static shapes go before moved ones.
         let mut unindexed: Vec<&Shape> = items
             .iter()
-            .filter(|i| !i.shape.mesh.tri.is_empty())
+            .filter(|i| i.shape.has_surface())
             .map(|i| &*i.shape)
             .filter(|s| s.index.get().is_none())
             .collect();
@@ -806,7 +857,7 @@ impl World {
         let mut hot = Vec::with_capacity(items.len());
         let mut sway_inv = Vec::new();
         for it in &items {
-            let index = if it.shape.mesh.tri.is_empty() { None } else { Some(Arc::clone(it.shape.index_arc())) };
+            let index = if !it.shape.has_surface() { None } else { Some(Arc::clone(it.shape.index_arc())) };
             let sway = if it.motion == Motion::Sways {
                 let idx = sway_inv.len() as u32;
                 sway_inv.push(it.inv[1]);
@@ -816,6 +867,7 @@ impl World {
             };
             hot.push(HotItem { inv0: it.inv[0], index, motion: it.motion, no_shadow: it.no_shadow, _pad: [0; 2], sway });
         }
+        let has_strands = items.iter().any(|i| i.shape.strands.is_some());
         World {
             still: Bvh8::build_from(still.len(), |i| still[i].1[0].union(&still[i].1[1]), 1, |k| still[k[0] as usize].0),
             shadow_still,
@@ -823,6 +875,7 @@ impl World {
             items,
             hot,
             sway_inv,
+            has_strands,
         }
     }
 
@@ -1111,7 +1164,9 @@ impl World {
             let hot = &self.hot[i as usize];
             let Some(index) = hot.index.as_deref() else { return false };
             let local = self.to_local_at(i, hot, &ray, s);
-            if index.moves.is_empty() {
+            if let Some(si) = &index.strands {
+                same.iter().any(|p| si.meets_packet(p.number, &local, s))
+            } else if index.moves.is_empty() {
                 same.iter().any(|p| index.test_still(p.number, &local).0.any())
             } else {
                 same.iter().any(|p| index.test(p.number, &local, s).0.any())
