@@ -20,16 +20,19 @@ pub struct Spring {
     pub len: f32,
     /// How much it gives way, relative to living wood in leaf.
     pub soft: f32,
+    /// How freely it flutters on its stalk: 0 for wood, 1 for an ordinary
+    /// leaf, more for a petioled one such as birch or aspen.
+    pub flutter: f32,
     /// Corners of the mesh that it consists of.
     pub corners: Range<u32>,
 }
 
 impl Spring {
     /// Everything that sets it apart from others.
-    pub(crate) fn numbers(&self) -> [f32; 11] {
+    pub(crate) fn numbers(&self) -> [f32; 12] {
         let Range { start, end } = self.corners;
         let on = self.on.map_or(-1.0, |i| i as f32);
-        [on, self.at.x, self.at.y, self.at.z, self.dir.x, self.dir.y, self.dir.z, self.len, self.soft, start as f32, end as f32]
+        [on, self.at.x, self.at.y, self.at.z, self.dir.x, self.dir.y, self.dir.z, self.len, self.soft, self.flutter, start as f32, end as f32]
     }
 
     /// The same after `corners` and `springs` others have been put before it.
@@ -143,6 +146,7 @@ mod tests {
                 dir: way.norm(),
                 len: way.len(),
                 soft: 1.0,
+                flutter: 0.0,
                 corners: first..first + 3,
             });
         }

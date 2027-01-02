@@ -1286,7 +1286,7 @@ mod tests {
 
     #[test]
     fn a_softer_shape_is_hit_where_the_other_is() {
-        let spring = Spring { on: None, at: V3::ZERO, dir: V3::Y, len: 1.0, soft: 2.0, corners: 0..9 };
+        let spring = Spring { on: None, at: V3::ZERO, dir: V3::Y, len: 1.0, soft: 2.0, flutter: 0.0, corners: 0..9 };
         let old = Arc::new(Shape::new(Mesh { springs: Arc::new(vec![spring]), ..shapes::sphere(1.0, 24) }));
         let soft = old.softer(0.25);
         assert_eq!(soft.mesh.springs[0].soft, 0.5);

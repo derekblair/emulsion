@@ -346,7 +346,7 @@ pub(crate) mod tests {
             |m| m.tri[3].swap(1, 2),
             |m| m.slot[3] = 1,
             |m| m.motion = vec![V3::Y; m.p.len()],
-            |m| m.springs = Arc::new(vec![Spring { on: None, at: V3::ZERO, dir: V3::Y, len: 1.0, soft: 1.0, corners: 0..9 }]),
+            |m| m.springs = Arc::new(vec![Spring { on: None, at: V3::ZERO, dir: V3::Y, len: 1.0, soft: 1.0, flutter: 0.0, corners: 0..9 }]),
         ];
         for (i, change) in changes.iter().enumerate() {
             let mut other = m.clone();

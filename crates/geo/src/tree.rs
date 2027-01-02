@@ -344,7 +344,15 @@ impl Growth<'_> {
         }
         if !s.root {
             let corners = first..self.m.p.len() as u32;
-            self.springs.push(Spring { on: s.on, at: s.p, dir: s.dir, len: s.len, soft: if s.dead { DEAD } else { 1.0 }, corners });
+            // A stout collar or forked trunk stump is far stiffer than a slender
+            // shoot of the same length. Normal limbs, twigs and sprigs sit near r_usual.
+            let r_usual = 0.0085 * s.len * (s.len / 100.0).max(1e-3).powf(0.22);
+            let slender = (r_usual / s.r.max(1e-3)).min(1.0);
+            let mut soft = if s.dead { DEAD } else { 1.0 } * slender * slender;
+            if !s.dead && s.order >= 2 {
+                soft *= 1.0 + 0.70 * t.hang.clamp(0.0, 1.0);
+            }
+            self.springs.push(Spring { on: s.on, at: s.p, dir: s.dir, len: s.len, soft, flutter: 0.0, corners });
         }
         line
     }
@@ -508,7 +516,9 @@ impl Growth<'_> {
             let p = p + (dir + out * 0.3) * (0.25 * long.min(s.len));
             let first = self.m.p.len() as u32;
             self.leaf(p, dir, up, long);
-            self.springs.push(Spring { on: Some(me), at: p, dir, len: long, soft: 1.0, corners: first..self.m.p.len() as u32 });
+            // Petioled leaves on pendulous shoots (birch, aspen) tremble quicker and sooner.
+            let petiole = ((t.hang - 0.35) / 0.5).clamp(0.0, 1.0);
+            self.springs.push(Spring { on: Some(me), at: p, dir, len: long, soft: 1.0, flutter: 1.0 + 0.8 * petiole, corners: first..self.m.p.len() as u32 });
         }
         if t.foliage == Foliage::Tufts {
             self.springs[me as usize].corners.end = self.m.p.len() as u32;

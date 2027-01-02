@@ -341,7 +341,7 @@ impl Leaf {
         m.smooth(1.2);
         let tip = *spine.last().unwrap_or(&foot);
         if tip.len() > 1e-3 {
-            m.springs = Arc::new(vec![Spring { on: None, at: V3::ZERO, dir: tip.norm(), len: tip.len(), soft: 0.65, corners: 0..m.p.len() as u32 }]);
+            m.springs = Arc::new(vec![Spring { on: None, at: V3::ZERO, dir: tip.norm(), len: tip.len(), soft: 0.65, flutter: 0.6, corners: 0..m.p.len() as u32 }]);
         }
         m
     }

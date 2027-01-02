@@ -277,7 +277,7 @@ fn springs(m: &Mesh, petals: &[([V3; 2], usize)]) -> Vec<Spring> {
         let (lo, hi) = corners.fold((u32::MAX, 0), |(lo, hi), &i| (lo.min(i), hi.max(i + 1)));
         first = last;
         let way = tip - at;
-        Spring { on: None, at, dir: way.norm(), len: way.len(), soft: SOFT, corners: lo..hi }
+        Spring { on: None, at, dir: way.norm(), len: way.len(), soft: SOFT, flutter: 0.6, corners: lo..hi }
     };
     petals.iter().map(spring).collect()
 }
