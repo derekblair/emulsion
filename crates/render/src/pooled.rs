@@ -98,7 +98,7 @@ impl Account {
     fn owed(&self, all: &Account) -> [V3; 2] {
         let ratio = |a: &Account, k: usize| (a.found[k] + V3::splat(1e-12)) / (a.known[k] + V3::splat(1e-12));
         let sure = self.paths / (self.paths + SURE);
-        from_fn(|k| (ratio(self, k) * sure + ratio(all, k) * (1.0 - sure)).min(V3::splat(OWED)))
+        from_fn(|k| (ratio(self, k) * sure + ratio(all, k) * (1.0 - sure)).max(V3::ZERO).min(V3::splat(OWED)))
     }
 }
 
@@ -115,7 +115,7 @@ fn accounts(known: &[Known], calm: &[Known], lit: &[Received], places: &[&[Asked
         all = all.and(&own, lit[i].paths);
     }
     // What was taken from the brightest paths goes back to their regions first.
-    let dimmed = |light: V3, most: f32| light * (most / light.luma().max(1e-20)).min(1.0);
+    let dimmed = |light: V3, most: f32| light * (most.max(0.0) / light.luma().abs().max(1e-20)).min(1.0);
     let mut left = [V3::ZERO; 2];
     for i in 0..places.len() {
         let region = regions.get_mut(&key(i)).expect("every place has added to one");
@@ -127,9 +127,9 @@ fn accounts(known: &[Known], calm: &[Known], lit: &[Received], places: &[&[Asked
             left[k] += dimmed(taken - back, all.known[k].luma() * FLASH[1]);
         }
     }
-    let more: [V3; 2] = from_fn(|k| V3::ONE + left[k] / all.found[k].max(V3::splat(1e-12)));
+    let more: [V3; 2] = from_fn(|k| (V3::ONE + left[k] / all.found[k].max(V3::splat(1e-12))).max(V3::ZERO));
     for a in regions.values_mut().chain([&mut all]) {
-        a.found = from_fn(|k| a.found[k] * more[k]);
+        a.found = from_fn(|k| (a.found[k] * more[k]).max(V3::ZERO));
     }
     (regions, all)
 }
@@ -144,12 +144,13 @@ fn calm(lit: &[Received], places: &[(usize, f32)]) -> Known {
         let mut peaks: Vec<f32> = near().map(peak).collect();
         peaks.sort_by(|a, b| b.total_cmp(a));
         let others = near().map(|l| (l.light[k] - l.peak[k]).luma() * l.paths).sum::<f32>() / all;
-        let most = (others * LUCKY).max(peaks.get(WITNESSES).map_or(0.0, |p| p * RARE));
-        let light = own.light[k] - own.peak[k] * (1.0 - most / peak(own).max(1e-20)).max(0.0);
+        let most = (others * LUCKY).max(peaks.get(WITNESSES).map_or(0.0, |p| p * RARE)).max(0.0);
+        let light = (own.light[k] - own.peak[k] * (1.0 - most / peak(own).max(1e-20)).max(0.0)).max(V3::ZERO);
         // A single path varies much the same all around.
         let squares = |l: &Received| {
             let (peak, mean) = (peak(l), l.light[k].luma());
-            l.var[k] * l.paths - (peak - mean).powi(2) + (peak.min(most) - mean).powi(2)
+            let s = l.var[k] * l.paths - (peak - mean).powi(2) + (peak.min(most) - mean).powi(2);
+            if s.is_finite() { s } else { 0.0 }
         };
         let each = near().map(squares).sum::<f32>().max(0.0) / (all - places.len() as f32).max(1.0);
         (light, each / own.paths)
@@ -173,7 +174,7 @@ fn luck(known: &[Known], places: &[(usize, f32)]) -> Luck {
         let own = known[places[0].0].light[k];
         let others = || places[1..].iter().map(|(j, _)| known[*j].light[k].luma());
         let Some(most) = others().reduce(f32::max) else { return (own, V3::ZERO) };
-        let rest = own * (most / own.luma().max(1e-20)).min(1.0);
+        let rest = own * (most.max(0.0) / own.luma().max(1e-20)).min(1.0);
         let spare = (own - rest) / (others().sum::<f32>() + rest.luma()).max(1e-20);
         (rest, spare * (SUBTLE / spare.luma().max(1e-20)).min(1.0))
     };
@@ -313,5 +314,45 @@ mod tests {
             .collect();
         let bright = pooled(&places, &lit).iter().map(|k| k[0].x).fold(0.0, f32::max);
         assert!(bright < 3.0, "a place with {bright} times the light there is");
+    }
+
+    /// Two neighbouring places whose settled correction overshot below zero
+    /// must neither blow up to `OWED` nor wipe out the rest of the picture.
+    #[test]
+    fn negative_places_do_not_spoil_the_picture() {
+        let (mut places, _) = floor();
+        for dx in [0.0f32, 1.0] {
+            let p = v3(500.5 + dx, 0.0, 500.5);
+            places.push(vec![Asked {
+                cell: Cell::around(p, V3::Y, 1.0, [0.5; 3]),
+                p,
+                n: V3::Y,
+                d: -V3::Y,
+                s: 0.0,
+                foot: 0.0,
+                inside: crate::bodies::Inside::AIR,
+            }]);
+        }
+        let refs: Vec<&[Asked]> = places.iter().map(|a| &a[..]).collect();
+        for &(a, b) in &[(-0.14f32, -0.14f32), (-0.25, -0.25), (-0.09, -0.10)] {
+            let mut lit = vec![Received { light: [V3::ONE; 2], paths: 16.0, peak: [V3::splat(0.2); 2], var: [0.3; 2], body: 1.0 }; N * N];
+            // One bright path on the floor so `accounts` has non-zero `taken`.
+            let lucky = &mut lit[N * N / 2];
+            (lucky.light[1], lucky.peak[1], lucky.var[1]) = (V3::splat(20.0), V3::splat(19.0), 400.0);
+            for neg in [a, b] {
+                lit.push(Received {
+                    light: [V3::ONE, V3::splat(neg)],
+                    paths: 16.0,
+                    peak: [V3::splat(0.2), V3::splat(0.05)],
+                    var: [0.3, 4.0],
+                    body: 1.0,
+                });
+            }
+            let out = pooled(&refs, &lit);
+            for (i, k) in out[..N * N].iter().enumerate() {
+                assert!(k[1].is_finite() && k[1].x >= 0.0, "pair ({a}, {b}) spoiled place {i}: {:?}", k[1]);
+                assert!((k[1].x - 1.0).abs() < 0.15, "pair ({a}, {b}) shifted place {i} to {:?}", k[1]);
+            }
+        }
     }
 }
