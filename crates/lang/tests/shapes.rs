@@ -300,6 +300,82 @@ fn what_covers_a_shape_stays_where_nothing_changes() {
     assert!(moved[0] > 1500 && moved[1] * 40 < moved[0], "{moved:?}");
 }
 
+/// Grown `fur` on a shape where one bulge changes leaves still cheeks completely rooted.
+#[test]
+fn fur_stays_where_nothing_changes() {
+    let src = "b = solid 9,9,16 min(len(p-(0,4.5,0))-3,max(len((p.x,p.y-4.5,0))-.6,abs(p.z-2.5-2*t)-1))\nfur count 900 on b length .2\nvoid\nshot 2s on b";
+    let film = Film::compile(src).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut stage = film.stage(0, Cache::default()).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut moved = [0, 0];
+    for frame in [6, 20, 34] {
+        let sc = stage.scene(frame).unwrap_or_else(|e| panic!("{e:?}"));
+        let coat = sc.items.iter().find(|i| i.shape.strands.is_some()).expect("fur");
+        let s = coat.shape.strands.as_ref().unwrap();
+        for (k, m) in s.meta.iter().enumerate() {
+            if m.root.z < 2.0 {
+                let d = s.motion.get(s.starts[k] as usize).map_or(0.0, |v| v.len());
+                moved[(d > 0.02) as usize] += 1;
+            }
+        }
+    }
+    assert!(moved[0] > 1200 && moved[1] * 40 < moved[0], "{moved:?}");
+}
+
+/// Grown `fur` on a changing `solid` stays rooted to the moving skin without
+/// jumping across the shutter interval, both over the whole body and under `where`.
+#[test]
+fn fur_on_a_changing_shape_stays_where_it_grows() {
+    let form = "k = 1-.2*t\nb = solid 9,9,9 len(p-(0,4.5,0))-3.5*k\nfur count 600 on b length .25";
+    for limit in ["", "where p.y-4.5+k"] {
+        let film = Film::compile(&format!("{form} {limit}\nvoid\nshot 2s on b")).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut stage = film.stage(0, Cache::default()).unwrap_or_else(|e| panic!("{e:?}"));
+        let sc12 = stage.scene(12).unwrap_or_else(|e| panic!("{e:?}"));
+        let coat12 = sc12.items.iter().find(|i| i.shape.strands.is_some()).expect("fur item");
+        let s12 = coat12.shape.strands.as_ref().unwrap();
+        assert!(s12.meta.len() > 300, "got {} strands", s12.meta.len());
+        assert!(!s12.motion.is_empty(), "expected smooth shutter motion on shrinking ball");
+        let smeared = s12.starts[..s12.meta.len()].iter().filter(|&&v0| s12.motion[v0 as usize].len() > 0.05).count();
+        assert!(smeared < 12, "{smeared} of {} strands jump while shutter is open", s12.meta.len());
+        let sc36 = stage.scene(36).unwrap_or_else(|e| panic!("{e:?}"));
+        let coat36 = sc36.items.iter().find(|i| i.shape.strands.is_some()).expect("fur item");
+        let s36 = coat36.shape.strands.as_ref().unwrap();
+        assert!(s36.meta.len() > 250, "got {} strands at frame 36", s36.meta.len());
+        for m in &s36.meta {
+            let p = coat36.xf[0].point(m.root);
+            let r = (p - v3(0.0, 4.5, 0.0)).len();
+            assert!((r - 3.5 * 0.7).abs() < 0.12, "root drifted off shrunk surface: r={r}");
+        }
+    }
+}
+
+/// When a timed lid stays still while only another part (such as an eyeball)
+/// moves, both the lid solid and its grown fur coat are reused without rebuild.
+#[test]
+fn fur_is_reused_when_only_other_things_move() {
+    let src = "\
+def lid_part lid=1
+  ring = solid 4,4,2 max(len(p-(0,2,0))-1.5,abs(p.y-2)-.8*lid)
+    fur count 400 length .2
+void
+shot 3s from 0,2,12 on 0,2,0
+  lids = 1-.8*ease(2.0,2.5)
+  lid_part lid lids
+  ball .5 at sin(t*4),2,0
+";
+    let film = Film::compile(src).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut stage = film.stage(0, Cache::default()).unwrap_or_else(|e| panic!("{e:?}"));
+    let fur_shape = |scene: &em_scene::Scene| {
+        scene.items.iter().find(|i| i.shape.strands.is_some()).expect("fur").shape.clone()
+    };
+    let f0 = fur_shape(&stage.scene(0).unwrap());
+    let f1 = fur_shape(&stage.scene(1).unwrap());
+    let f2 = fur_shape(&stage.scene(2).unwrap());
+    assert!(Arc::ptr_eq(&f0, &f1) && Arc::ptr_eq(&f1, &f2), "still-lid fur must reuse the exact cached shape");
+    let f54 = fur_shape(&stage.scene(54).unwrap());
+    assert!(!Arc::ptr_eq(&f0, &f54), "moving-lid frame must rebuild fur");
+    assert!(!f54.strands.as_ref().unwrap().motion.is_empty(), "moving-lid fur must have shutter motion");
+}
+
 #[test]
 fn shapes_and_materials_are_shared_between_copies() {
     let i = items("row 5 ball 2 matte color=red");

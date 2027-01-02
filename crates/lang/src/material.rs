@@ -17,7 +17,7 @@ use crate::value::{Val, S};
 use em_base::{hash, v3, V3};
 use em_field::{Graph, Input, Program, Un, N};
 use em_scene::sound::Stock;
-use em_scene::{Material, Medium, Slot};
+use em_scene::{Hair, Material, Medium, Slot};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -39,6 +39,7 @@ const FIELDS: &[(&str, Slot, usize)] = &[
     ("opacity", Slot::Opacity, 1),
     ("film", Slot::Film, 1),
     ("glow", Slot::EmitR, 3),
+    ("medulla", Slot::Medulla, 1),
 ];
 
 /// Properties of the whole body. `bump` and `displace` are heights in cm;
@@ -49,6 +50,8 @@ const REST: &[(&str, Measure)] = &[
     ("bump", Measure::Place),
     ("displace", Measure::Place),
     ("warp", Measure::Place),
+    ("shift", Measure::Share),
+    ("azimuth", Measure::PART),
     ("ior", Measure::Within(1.0, 5.0, "it is 1 in air, 1.33 in water and 2.4 in diamond")),
     ("abbe", Measure::Share),
     ("rimtint", Measure::PART),
@@ -610,6 +613,16 @@ impl Builder<'_> {
         let scalar = |b: &Self, n: &str, d: f32| -> Result<f32> { Ok(constant(b, n)?.map_or(d, |v| v.x)) };
         m.ior = scalar(self, "ior", 1.5)?;
         m.abbe = scalar(self, "abbe", m.abbe)?.max(1.0);
+        let medulla_set = get(self, "medulla").is_some_and(|v| v.num() != Some(0.0));
+        if medulla_set || get(self, "shift").is_some() || get(self, "azimuth").is_some() {
+            let shift_deg = scalar(self, "shift", 3.0)?;
+            let azimuth = scalar(self, "azimuth", 0.32)?.clamp(0.12, 1.0);
+            let medulla = get(self, "medulla").and_then(|v| v.num()).unwrap_or(0.55).clamp(0.0, 0.85);
+            if constant(self, "ior")?.is_none() {
+                m.ior = 1.55;
+            }
+            m.hair = Some(Hair { shift: shift_deg.to_radians(), azimuth, medulla });
+        }
         m.rim = constant(self, "rimtint")?.unwrap_or(m.rim);
         m.thin = scalar(self, "thin", 0.0)? > 0.0;
         m.rank = scalar(self, "rank", 0.0)?.clamp(0.0, 255.0) as u8;

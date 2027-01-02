@@ -59,6 +59,11 @@ impl Grain {
         self.usual > 0.0
     }
 
+    /// Whether this is the rough initial pass before the camera view is known.
+    pub(crate) fn is_first(&self) -> bool {
+        self.first
+    }
+
     /// Whether something can wait until it is known what there is: what grows for the lens of a shot takes long and tells nothing
     /// about how near everything else is.
     pub fn waits(&mut self) -> bool {

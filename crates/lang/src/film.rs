@@ -51,6 +51,7 @@ pub use plain::Shapes;
 /// since a constant would be in the program once for every part that reads it.
 pub(crate) static STD: &[File] = &[
     (MATERIALS, include_str!("../std/materials.em")),
+    (MATERIALS, include_str!("../std/fur.em")),
     ("traces", include_str!("../std/traces.em")),
     ("table", include_str!("../std/objects.em")),
     ("table", include_str!("../std/soft.em")),
@@ -942,7 +943,7 @@ fn expose(items: &mut [Item], later: &[Item]) {
         x.xf[1] = y.xf[1];
         if !Arc::ptr_eq(&x.shape, &y.shape) {
             let pair = [&x.shape, &y.shape].map(Arc::as_ptr);
-            let shape = bent.entry(pair).or_insert_with(|| x.shape.towards(&y.shape.mesh).map(Arc::new));
+            let shape = bent.entry(pair).or_insert_with(|| x.shape.towards_shape(&y.shape).map(Arc::new));
             x.shape = shape.as_ref().unwrap_or(&x.shape).clone();
         }
     }

@@ -15,6 +15,7 @@ use crate::error::{err, Error, Result};
 use crate::eval::{named_color, Env, Held, Sides, Var, Voice, MIXED};
 use crate::forms::HULL;
 use crate::grain::Grain;
+use crate::fur::FUR;
 use crate::group::{Group, Piece, Solid};
 use crate::lamps;
 use crate::lexicon::{is_inner, Kind};
@@ -230,14 +231,14 @@ const REEL: &[&str] = &["film", "shot", "fade", "flight", "must"];
 /// Is this a word of the language itself, which nobody can give a meaning of
 /// their own? A statement that begins with it would not find that.
 pub(crate) fn is_taken(head: &str) -> bool {
-    let commands = [REEL, STAGE, SOUND, ARRANGE, ACTS, VISTA, &[GROUP, HANG]];
+    let commands = [REEL, STAGE, SOUND, ARRANGE, ACTS, VISTA, &[GROUP, HANG, FUR]];
     commands.iter().any(|c| c.contains(&head)) || prims::find(head).is_some() || lamps::find(head).is_some()
 }
 
 /// Statements that are no thing of the library: what an author can begin a line with
 /// besides those.
 pub(crate) fn spoken() -> Vec<&'static str> {
-    [ACTS, VISTA, &STAGE[2..], SOUND, ARRANGE, &[GROUP, HANG]].concat()
+    [ACTS, VISTA, &STAGE[2..], SOUND, ARRANGE, &[GROUP, HANG, FUR]].concat()
 }
 
 /// Heads a block whose objects are placed by their own coordinates and then
@@ -257,7 +258,7 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn is_object(&self, w: &str) -> bool {
-        self.lib.defs.contains_key(w) || prims::find(w).is_some() || lamps::find(w).is_some() || ARRANGE.contains(&w) || ACTS.contains(&w) || VISTA.contains(&w) || w == HANG
+        self.lib.defs.contains_key(w) || prims::find(w).is_some() || lamps::find(w).is_some() || ARRANGE.contains(&w) || ACTS.contains(&w) || VISTA.contains(&w) || w == HANG || w == FUR
     }
 
     /// Has the definition of this object a parameter of that name?
@@ -476,7 +477,7 @@ impl<'a> Builder<'a> {
             whole: if bare { made.own.clone() } else { Solid::new(made.all.clone()) },
             solid: made.own,
             timed,
-            blends: c.head == GROUP || c.head == "cover",
+            blends: c.head == GROUP || c.head == "cover" || c.head == FUR,
         };
         for w in words.iter().filter(|w| self.depth > 0 && self.lib.sought.contains(**w)) {
             out.parts.push(((*w).into(), named.whole.outline().to_vec()));
@@ -572,6 +573,8 @@ impl<'a> Builder<'a> {
             self.vista(c, at, names)?
         } else if c.head == HANG {
             self.hung(c, at, names)?
+        } else if c.head == FUR {
+            return self.furry(c, at, support, names);
         } else if c.head == HULL && !c.body.is_empty() {
             self.hulled(c, at, names)?
         } else if unites(c) {
@@ -850,7 +853,7 @@ impl<'a> Builder<'a> {
         let fixture = || self.lib.fixtures.get(head).filter(|_| self.depth > 1);
         let Some(def) = self.lib.defs.get(head).or_else(fixture).cloned() else {
             let all = self.lib.defs.keys().chain(self.lib.sets.keys()).chain(prims::all().map(|p| p.name));
-            let all = all.chain(lamps::LAMPS.iter().map(|l| l.name)).chain(REEL.iter().chain(STAGE).chain(SOUND).chain(ARRANGE).chain(ACTS).chain(VISTA).copied()).chain([GROUP, HANG]);
+            let all = all.chain(lamps::LAMPS.iter().map(|l| l.name)).chain(REEL.iter().chain(STAGE).chain(SOUND).chain(ARRANGE).chain(ACTS).chain(VISTA).copied()).chain([GROUP, HANG, FUR]);
             return err(at, match head {
                 _ if instead::say(instead::LINES, head).is_some() => no_thing(head, all),
                 _ if self.lib.fixtures.contains_key(head) => format!("{head} is set up by a light statement: light {head} left"),
@@ -1369,7 +1372,7 @@ fn is_color(e: &Expr) -> bool {
 pub(crate) fn fuse(g: Group, key: u64, join: impl FnOnce(&[Piece], &[Vec<u8>]) -> Arc<Shape>) -> Group {
     let solid = |p: &Piece| {
         let plain = |m: &Mat| !m.mat.drives(Slot::Clear) && !m.mat.emits();
-        p.light.is_none() && !p.no_shadow && !p.off_camera && !p.slight && p.mats.iter().all(plain)
+        p.light.is_none() && !p.no_shadow && !p.off_camera && !p.slight && p.shape.strands.is_none() && p.mats.iter().all(plain)
     };
     let (mut melt, keep): (Vec<Piece>, Vec<Piece>) = g.pieces.into_iter().partition(solid);
     let tris: usize = melt.iter().map(|p| p.shape.mesh.tri.len()).sum();

@@ -73,7 +73,7 @@ impl Shapes {
         self.kept.contains_key(&key) || self.passing.iter().any(|p| p.contains_key(&key))
     }
 
-    fn get(&mut self, key: u64) -> Option<Arc<Shape>> {
+    pub(crate) fn get(&mut self, key: u64) -> Option<Arc<Shape>> {
         if let Some(s) = self.kept.get(&key).or_else(|| self.passing[0].get(&key)) {
             return Some(s.clone());
         }
@@ -108,17 +108,23 @@ impl Shapes {
     /// built from its first shape, never from the last one, so that a frame
     /// does not depend on which others were made before it.
     fn pass(&mut self, key: u64, shape: Shape, id: u64) -> Arc<Shape> {
-        let s = match self.first.get(&id).filter(|f| f.mesh.is_built_like(&shape.mesh)) {
+        let s = match self.first.get(&id).filter(|f| !shape.mesh.tri.is_empty() && f.mesh.is_built_like(&shape.mesh)) {
             Some(first) => first.moved(shape.mesh),
             None => shape,
         };
         let s = Arc::new(s.known_by(key));
-        if self.opening {
+        if self.opening && !s.mesh.tri.is_empty() {
             self.first.entry(id).or_insert_with(|| s.clone());
         }
         self.moving += s.mesh.tri.len();
         self.passing[0].insert(key, s.clone());
         s
+    }
+
+    /// Cache a shape without triangle-mesh displacement (used for grown fur
+    /// coats, which reuse their BVH across frames whenever the host stays still).
+    pub(crate) fn store(&mut self, key: u64, shape: Shape, timed: bool, id: u64) -> Arc<Shape> {
+        if timed { self.pass(key, shape, id) } else { self.keep(key, shape) }
     }
 }
 
