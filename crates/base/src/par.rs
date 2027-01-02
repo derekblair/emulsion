@@ -70,34 +70,48 @@ impl Crew<'_> {
     }
 }
 
-/// Run `f(state, i)` for every `i < n`. `init` builds one scratch state per thread.
-pub fn for_each_init<S>(n: usize, init: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize) + Sync) {
+/// Run `work` on up to `n` worker threads, each drawing item indices from `next`.
+#[inline(never)]
+fn run(n: usize, work: &(dyn Fn(&AtomicUsize) + Sync)) {
     let all = threads();
     let workers = all.min(n);
+    let next = AtomicUsize::new(0);
     if workers <= 1 {
-        let mut s = init();
-        (0..n).for_each(|i| f(&mut s, i));
+        work(&next);
         return;
     }
-    let next = AtomicUsize::new(0);
-    let work = || {
-        sharing(all / workers, || {
-            let mut s = init();
-            loop {
-                let i = next.fetch_add(1, Relaxed);
-                if i >= n {
-                    break;
-                }
-                f(&mut s, i);
-            }
-        })
-    };
-    let crew = Crew { next: &next, n, spare: AtomicIsize::new(workers as isize - 1), work: &work };
+    let job = || sharing(all / workers, || work(&next));
+    let crew = Crew { next: &next, n, spare: AtomicIsize::new(workers as isize - 1), work: &job };
     std::thread::scope(|scope| crew.join(scope));
 }
 
+/// Run `f(state, i)` for every `i < n`. `init` builds one scratch state per thread.
+pub fn for_each_init<S>(n: usize, init: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize) + Sync) {
+    run(n, &|next| {
+        let mut s = init();
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            if i >= n {
+                break;
+            }
+            f(&mut s, i);
+        }
+    });
+}
+
+#[inline(never)]
+fn for_each_dyn(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    run(n, &|next| loop {
+        let i = next.fetch_add(1, Relaxed);
+        if i >= n {
+            break;
+        }
+        f(i);
+    });
+}
+
 pub fn for_each(n: usize, f: impl Fn(usize) + Sync) {
-    for_each_init(n, || (), |_, i| f(i));
+    for_each_dyn(n, &f);
 }
 
 /// Parallel map preserving order.
