@@ -147,7 +147,12 @@ its left.
 **Copies** `row 5 gap 3 cup turn 40` turns every cup, `row 5 turn 40 cup` the
 row, and a `stack` carries what is indented under it. `cover 90 seed` sets copies
 into the surface of what it is indented under (`press .05` deep, `spiral` as
-plants grow, `where EXPR(p)`). `group turn t*20` moves the things in its block,
+plants grow, `where EXPR(p)`). `fur` grows hair or animal fur directly on what it stands under (or `fur on head`),
+taking any colour (`fur cream`) or material (`tabby`, `hair`, or your own) with
+optional fields `length`, `thick`, `density` (hairs per cm2, or `count`), `lie`
+(a 3D direction), `lift`, `curl`, `clump`, `guard` (0 to 1), `where`, `whorl
+x,y,z[,spin[,r]]`, and `part x,y,z[,nx,ny,nz[,w]]`; in a material `uv.x`
+runs root (0) to tip (1) and `uv.y` marks guard hairs (1) from underwool (0). `group turn t*20` moves the things in its block,
 placed by coordinates, as one. `for i 10`, `if a>b`, `else`. `.9..1.1,1,.9..1.1`
 is random by axis. Chance is the same in every shot: `bunch 9 tulip in vase`
 gives one bouquet.
@@ -331,9 +336,11 @@ box 9,6,6 round .3 rust age .6
 ```
 **Properties** `color rough haze metal rimtint spec aniso coat coatrough sheen
 film clear through sss opacity glow bump displace ior thin tint depth radius
-rank`: most go from 0 to 1, or to 100% (`haze`: share of a wide skirt around the
-highlight; `film`: nm; `displace`, from `p`, `uv` and `n` only, is real geometry, and
-`warp`, from the same, where a point goes). `for i 5` repeats the lines below it.
+rank medulla shift azimuth`: most go from 0 to 1, or to 100% (`haze`: share
+of a wide skirt around the highlight; `film`: nm; setting `medulla` core
+brightness, `shift` cuticle tilt in degrees, or `azimuth` cross-section
+roughness switches on cylindrical hair scattering; `displace`, from `p`, `uv`
+and `n` only, is real geometry, and `warp`, from the same, where a point goes). `for i 5` repeats the lines below it.
 **Colours** in formulas are `rgb(.9,.2,.05)`, shares of light and not codes, and
 `hsv(.1,.5,.4)`; `kelvin(2700)` is that of a lamp.
 **Functions** `rnd(2,5)` (what `2..5` is outside formulas, `rnd()` from 0 to 1),
