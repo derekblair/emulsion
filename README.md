@@ -42,9 +42,9 @@ How it works: https://raw.githubusercontent.com/MiomboAI/bask/main/skills/bask/S
 
 https://github.com/user-attachments/assets/22b8f7b5-76bb-46b4-bfa8-8b45c7e9e561
 
-**DeepSeek V4.1 Flash**, open weights, [10 lines](scenes/mountainlake.em) for about 3 cents:
+**GPT-6.3-Astra** again, [158 words](scenes/bubble.em), the bubbles' flight steadied by Claude:
 
-https://github.com/user-attachments/assets/b5cb4cd7-0b65-42b7-a397-8a1bdeacda92
+https://github.com/user-attachments/assets/9e567840-7db2-4c95-a2c0-34bb74aba50f
 
 **Kimi K3.2 Flash**, [7 lines](scenes/kimisea.em):
 
