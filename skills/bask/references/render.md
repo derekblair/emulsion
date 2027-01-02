@@ -10,7 +10,6 @@ Look at frames (`ffmpeg -ss 2 -i film.mp4 -frames:v 1 f.png`) at full size: firs
 | What is wrong | What helps |
 |---|---|
 | Blotches in a soft moving distance | `--spp 8` |
-| Leaves near or out of focus flicker | `wind .7 right` |
 | White specks in glass or drops | `--spp 16` |
 | What floats over ground hops | Put it into a `def` at `0,0,0` |
 | Fur or seeds smear on a fast changing shape | Change it slowly |
